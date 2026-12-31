@@ -1,0 +1,29 @@
+# Dependencies
+node_modules/
+server/node_modules/
+client/node_modules/
+
+# Build outputs
+dist/
+server/dist/
+client/dist/
+build/
+
+# Environment variables & secrets (keep .env.example)
+.env
+.env.local
+.env.*.local
+server/.env
+client/.env
+
+# Logs & OS files
+*.log
+*.tsbuildinfo
+npm-debug.log*
+.DS_Store
+Thumbs.db
+
+# IDE / local DB files
+.vscode/
+*.db
+*.db-journal

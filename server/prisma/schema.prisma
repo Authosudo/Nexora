@@ -1,0 +1,310 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  ADMIN
+  ESTIMATOR
+  SALES
+  VIEWER
+}
+
+enum AuthProvider {
+  CREDENTIALS
+  BUSINESS_EMAIL
+  GOOGLE
+  MICROSOFT
+  APPLE
+}
+
+enum EnquiryStatus {
+  DRAFT
+  IN_PROGRESS
+  COSTED
+  QUOTED
+  WON
+  LOST
+}
+
+model Workspace {
+  id        String   @id @default(cuid())
+  name      String
+  slug      String   @unique
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  users            User[]
+  customers        Customer[]
+  materials        Material[]
+  enquiries        Enquiry[]
+  settings         CompanySetting?
+  auditLogs        AuditLog[]
+  notifications    Notification[]
+  gmailConnections GmailConnection[]
+  emailLogs        EmailLog[]
+}
+
+model User {
+  id              String       @id @default(cuid())
+  workspaceId     String
+  workspace       Workspace    @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  name            String
+  email           String       @unique
+  passwordHash    String?
+  authProvider    AuthProvider @default(CREDENTIALS)
+  providerSubject String?
+  role            Role         @default(VIEWER)
+  department      String
+  isActive        Boolean      @default(true)
+  lastLoginAt     DateTime?
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+
+  enquiries       Enquiry[]        @relation("EnquiryCreatedBy")
+  quotations      Quotation[]      @relation("QuotationCreatedBy")
+  auditLogs       AuditLog[]
+  notifications   Notification[]
+  gmailConnection GmailConnection?
+  sentEmails      EmailLog[]
+
+  @@index([workspaceId])
+  @@index([role])
+  @@index([isActive])
+}
+
+model Notification {
+  id            String    @id @default(cuid())
+  workspaceId   String
+  workspace     Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  recipientId   String?
+  recipient     User?     @relation(fields: [recipientId], references: [id], onDelete: Cascade)
+  recipientRole Role?
+  title         String
+  message       String
+  type          String    @default("INFO")
+  link          String?
+  isRead        Boolean   @default(false)
+  createdAt     DateTime  @default(now())
+
+  @@index([workspaceId])
+  @@index([recipientId])
+  @@index([isRead])
+  @@index([createdAt])
+}
+
+model GmailConnection {
+  id              String    @id @default(cuid())
+  workspaceId     String
+  workspace       Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  userId          String    @unique
+  user            User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  gmailAddress    String
+  isConnected     Boolean   @default(true)
+  notifyOnEnquiry Boolean   @default(true)
+  notifyOnCosted  Boolean   @default(true)
+  notifyOnQuote   Boolean   @default(true)
+  notifyOnTeam    Boolean   @default(true)
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@index([workspaceId])
+}
+
+model EmailLog {
+  id          String    @id @default(cuid())
+  workspaceId String
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  senderId    String?
+  sender      User?     @relation(fields: [senderId], references: [id], onDelete: SetNull)
+  senderEmail String
+  toEmail     String
+  subject     String
+  bodyPreview String
+  status      String    @default("QUEUED")
+  provider    String    @default("GMAIL_COMPOSE")
+  createdAt   DateTime  @default(now())
+
+  @@index([workspaceId])
+  @@index([createdAt])
+}
+
+model AuditLog {
+  id          String    @id @default(cuid())
+  workspaceId String
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  actorId     String?
+  actor       User?     @relation(fields: [actorId], references: [id], onDelete: SetNull)
+  actorEmail  String
+  actorRole   Role
+  action      String
+  entityType  String
+  entityId    String?
+  summary     String
+  createdAt   DateTime  @default(now())
+
+  @@index([workspaceId])
+  @@index([action])
+  @@index([entityType])
+  @@index([createdAt])
+}
+
+model Customer {
+  id          String    @id @default(cuid())
+  workspaceId String
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  companyName String
+  contactName String
+  email       String
+  phone       String
+  gstNumber   String?
+  city        String
+  state       String
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  enquiries   Enquiry[]
+
+  @@index([workspaceId])
+}
+
+model Material {
+  id          String    @id @default(cuid())
+  workspaceId String
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  code        String
+  name        String
+  category    String
+  density     Float     @default(7.85)
+  ratePerKg   Float
+  scrapPct    Float     @default(5)
+  unit        String    @default("kg")
+  supplier    String?
+  updatedAt   DateTime  @updatedAt
+  createdAt   DateTime  @default(now())
+
+  @@unique([workspaceId, code])
+  @@index([workspaceId])
+}
+
+model Enquiry {
+  id              String        @id @default(cuid())
+  workspaceId     String
+  workspace       Workspace     @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  enquiryNo       String
+  title           String
+  partNumber      String
+  quantity        Int
+  targetDate      DateTime?
+  status          EnquiryStatus @default(DRAFT)
+  currentStep     Int           @default(1)
+  notes           String?
+  drawingName     String?
+  drawingNotes    String?
+  aiExtracted     Boolean       @default(false)
+  dimensionsJson  String?
+
+  materialCost    Float         @default(0)
+  machineCost     Float         @default(0)
+  labourCost      Float         @default(0)
+  toolingCost     Float         @default(0)
+  overheadPct     Float         @default(15)
+  profitMarginPct Float         @default(20)
+  finalUnitPrice  Float         @default(0)
+  finalTotalPrice Float         @default(0)
+
+  customerId      String
+  customer        Customer      @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  createdById     String?
+  createdBy       User?         @relation("EnquiryCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+
+  bomItems        BomItem[]
+  processCosts    ProcessCost[]
+  quotations      Quotation[]
+
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  @@unique([workspaceId, enquiryNo])
+  @@index([workspaceId])
+  @@index([status])
+  @@index([createdById])
+}
+
+model BomItem {
+  id           String   @id @default(cuid())
+  enquiryId    String
+  enquiry      Enquiry  @relation(fields: [enquiryId], references: [id], onDelete: Cascade)
+  itemCode     String
+  description  String
+  material     String
+  lengthMm     Float    @default(0)
+  widthMm      Float    @default(0)
+  thicknessMm  Float    @default(0)
+  qtyPerUnit   Int      @default(1)
+  unitWeightKg Float    @default(0)
+  scrapPct     Float    @default(5)
+  createdAt    DateTime @default(now())
+}
+
+model ProcessCost {
+  id          String   @id @default(cuid())
+  enquiryId   String
+  enquiry     Enquiry  @relation(fields: [enquiryId], references: [id], onDelete: Cascade)
+  processName String
+  machineName String
+  cycleMin    Float
+  machineRate Float
+  labourRate  Float
+  setupCost   Float    @default(0)
+  createdAt   DateTime @default(now())
+}
+
+model Quotation {
+  id            String   @id @default(cuid())
+  quoteNo       String   @unique
+  enquiryId     String
+  enquiry       Enquiry  @relation(fields: [enquiryId], references: [id], onDelete: Cascade)
+  version       Int      @default(1)
+  subtotal      Float
+  gstPct        Float    @default(18)
+  gstAmount     Float
+  grandTotal    Float
+  validityDays  Int      @default(30)
+  paymentTerms  String
+  deliveryWeeks Int      @default(4)
+  status        String   @default("ISSUED")
+
+  createdById   String?
+  createdBy     User?    @relation("QuotationCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+
+  createdAt     DateTime @default(now())
+
+  @@index([enquiryId])
+  @@index([createdById])
+}
+
+model CompanySetting {
+  id                 String    @id @default(cuid())
+  workspaceId        String    @unique
+  workspace          Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  companyName        String
+  legalName          String
+  gstNumber          String
+  panNumber          String
+  defaultGstPct      Float     @default(18)
+  defaultOverheadPct Float     @default(0)
+  defaultMarginPct   Float     @default(0)
+  currency           String    @default("INR")
+  address            String
+  phone              String
+  email              String
+  paymentTerms       String
+  quotationTerms     String
+  updatedAt          DateTime  @updatedAt
+}
