@@ -87,7 +87,16 @@ function buildSlug(name: string): string {
 }
 
 function makeLocalToken(user: { id: string; email: string; role: Role; workspaceId: string }): string {
-  return `local.${btoa(JSON.stringify(user))}.session`;
+  const bytes = new TextEncoder().encode(JSON.stringify(user));
+  let binary = '';
+  for (const b of bytes) binary += String.fromCharCode(b);
+  return `local.${btoa(binary)}.session`;
+}
+
+function notifyBellRefresh(): void {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new Event('nexora:notifications-updated'));
+  }
 }
 
 export function maskEnquiryForRole(enquiry: Enquiry, role: Role): Enquiry {
@@ -690,6 +699,7 @@ export async function createEnquiry(
     type: 'ENQUIRY',
     link: `/enquiries/${newEnq.id}`,
   });
+  notifyBellRefresh();
   return maskEnquiryForRole(newEnq, user.role);
 }
 
@@ -722,12 +732,17 @@ export async function updateEnquiryDetails(
   if (idx === -1) throw new Error('Enquiry not found.');
   const existing = list[idx];
   const nextQty = payload.quantity ?? existing.quantity;
+  if (!Number.isFinite(nextQty) || nextQty <= 0) {
+    throw new Error('Order quantity must be a positive whole number.');
+  }
   const updated: Enquiry = {
     ...existing,
     ...payload,
-    quantity: nextQty,
+    quantity: Math.floor(nextQty),
     finalTotalPrice:
-      existing.finalUnitPrice !== null ? existing.finalUnitPrice * nextQty : existing.finalTotalPrice,
+      existing.finalUnitPrice !== null
+        ? existing.finalUnitPrice * Math.floor(nextQty)
+        : existing.finalTotalPrice,
     updatedAt: new Date().toISOString(),
   };
   list[idx] = updated;
@@ -983,6 +998,7 @@ export async function updateEnquiryCosting(
     type: 'SUCCESS',
     link: `/enquiries/${updated.id}`,
   });
+  notifyBellRefresh();
   return maskEnquiryForRole(updated, user.role);
 }
 
@@ -1067,6 +1083,7 @@ export async function generateQuotation(
     type: 'QUOTATION',
     link: `/enquiries/${enquiryId}`,
   });
+  notifyBellRefresh();
   return quotation;
 }
 
@@ -1124,6 +1141,10 @@ export async function saveMaterial(
       summary: `Updated ${updated.code}: ₹${updated.ratePerKg}/kg, scrap ${updated.scrapPct}%`,
     });
     return updated;
+  }
+  const codeNorm = material.code.trim().toLowerCase();
+  if (list.some((m) => m.code.trim().toLowerCase() === codeNorm)) {
+    throw new Error(`Material code "${material.code}" already exists in your workspace.`);
   }
   const created: Material = {
     ...material,
@@ -1518,7 +1539,9 @@ export async function fetchGmailStatus(
   }
   const connection =
     getLocalGmailConnections(user.workspaceId).find((c) => c.userId === user.id) ?? null;
-  const logs = getLocalEmailLogs(user.workspaceId);
+  const allLogs = getLocalEmailLogs(user.workspaceId);
+  const logs =
+    user.role === 'ADMIN' ? allLogs : allLogs.filter((l) => l.senderId === user.id);
   return { connection, smtpConfigured: false, logs };
 }
 
@@ -1628,6 +1651,7 @@ export async function sendGmailEmail(
     type: 'EMAIL',
     link: '/notifications',
   });
+  notifyBellRefresh();
   appendLocalAuditLog(user.workspaceId, {
     actorId: user.id,
     actorEmail: user.email,

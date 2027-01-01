@@ -59,8 +59,13 @@ router.post('/', authorizeRoles(Role.ADMIN, Role.ESTIMATOR), async (req: Request
     });
     res.status(201).json({ material });
   } catch (err) {
+    const code = (err as { code?: string }).code;
+    if (code === 'P2002') {
+      res.status(409).json({ error: 'A material with this code already exists in your workspace.' });
+      return;
+    }
     console.error('POST /materials error:', err);
-    res.status(500).json({ error: 'Failed to create material (code may already exist in workspace).' });
+    res.status(500).json({ error: 'Failed to create material.' });
   }
 });
 

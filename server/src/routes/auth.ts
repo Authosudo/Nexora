@@ -203,6 +203,10 @@ router.post('/register-business', async (req: Request, res: Response) => {
       workspace: safeWorkspace,
     });
   } catch (err) {
+    if ((err as { code?: string }).code === 'P2002') {
+      res.status(409).json({ error: 'An account with this email already exists. Please sign in instead.' });
+      return;
+    }
     console.error('Business registration error:', err);
     res.status(503).json({ error: 'Database unavailable.' });
   }

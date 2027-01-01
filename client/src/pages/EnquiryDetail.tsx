@@ -136,8 +136,14 @@ export const EnquiryDetail: React.FC = () => {
   };
 
   useEffect(() => {
+    setDrawingText('');
+    setAttachedImage(null);
+    setLastExtraction(null);
+    setPreviewQuote(null);
+    setNotice(null);
+    setError(null);
     void load();
-  }, [id, currentUser?.role, token, mode]);
+  }, [id, currentUser?.id, currentUser?.role, token, mode]);
 
   if (!currentUser) return null;
   if (loading) {
@@ -160,10 +166,14 @@ export const EnquiryDetail: React.FC = () => {
   const canSeeQuoteTotal = currentUser.role !== 'VIEWER';
   const canDeleteEnquiry = can('users:manage');
 
+  const safeNum = (v: number) => (Number.isFinite(v) && v >= 0 ? v : 0);
   const baseCost =
-    costForm.materialCost + costForm.machineCost + costForm.labourCost + costForm.toolingCost;
-  const withOverhead = baseCost * (1 + costForm.overheadPct / 100);
-  const computedUnitPrice = Math.round(withOverhead * (1 + costForm.profitMarginPct / 100));
+    safeNum(costForm.materialCost) +
+    safeNum(costForm.machineCost) +
+    safeNum(costForm.labourCost) +
+    safeNum(costForm.toolingCost);
+  const withOverhead = baseCost * (1 + safeNum(costForm.overheadPct) / 100);
+  const computedUnitPrice = Math.round(withOverhead * (1 + safeNum(costForm.profitMarginPct) / 100));
   const computedTotalPrice = computedUnitPrice * enquiry.quantity;
 
   const flashNotice = (msg: string) => {
@@ -172,14 +182,24 @@ export const EnquiryDetail: React.FC = () => {
   };
 
   const handleSaveMeta = async () => {
+    if (!metaForm.title.trim() || !metaForm.partNumber.trim()) {
+      setError('Component title and Part Number cannot be empty.');
+      return;
+    }
+    const qty = Number(metaForm.quantity);
+    if (!Number.isFinite(qty) || qty <= 0) {
+      setError('Order quantity must be a positive whole number.');
+      return;
+    }
     setSaving(true);
+    setError(null);
     try {
       const updated = await updateEnquiryDetails(
         enquiry.id,
         {
-          title: metaForm.title,
-          partNumber: metaForm.partNumber,
-          quantity: Number(metaForm.quantity),
+          title: metaForm.title.trim(),
+          partNumber: metaForm.partNumber.trim(),
+          quantity: Math.floor(qty),
           targetDate: metaForm.targetDate || null,
           notes: metaForm.notes,
         },
@@ -371,6 +391,9 @@ export const EnquiryDetail: React.FC = () => {
     }
   };
 
+  const csvCell = (val: string | number | null | undefined) =>
+    `"${String(val ?? '').replace(/"/g, '""')}"`;
+
   const exportQuoteCsv = (q: Quotation) => {
     const rows = [
       ['Quote No', q.quoteNo],
@@ -379,16 +402,16 @@ export const EnquiryDetail: React.FC = () => {
       ['Part Number', enquiry.partNumber],
       ['Component', enquiry.title],
       ['Customer', enquiry.customer.companyName],
-      ['Quantity', String(enquiry.quantity)],
-      ['Unit Price (Ex-GST)', String(enquiry.finalUnitPrice ?? '')],
-      ['Subtotal (INR)', String(q.subtotal)],
-      [`GST (${q.gstPct}%)`, String(q.gstAmount)],
-      ['Grand Total (INR)', String(q.grandTotal)],
-      ['Validity (Days)', String(q.validityDays)],
-      ['Delivery (Weeks)', String(q.deliveryWeeks)],
-      ['Payment Terms', `"${q.paymentTerms}"`],
+      ['Quantity', enquiry.quantity],
+      ['Unit Price (Ex-GST)', enquiry.finalUnitPrice ?? ''],
+      ['Subtotal (INR)', q.subtotal],
+      [`GST (${q.gstPct}%)`, q.gstAmount],
+      ['Grand Total (INR)', q.grandTotal],
+      ['Validity (Days)', q.validityDays],
+      ['Delivery (Weeks)', q.deliveryWeeks],
+      ['Payment Terms', q.paymentTerms],
     ];
-    const csv = rows.map((r) => r.join(',')).join('\n');
+    const csv = rows.map((r) => `${csvCell(r[0])},${csvCell(r[1])}`).join('\n');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -431,6 +454,8 @@ export const EnquiryDetail: React.FC = () => {
       );
       if (res.status === 'SENT') {
         flashNotice(`Quotation ${q.quoteNo} sent via Gmail SMTP to ${enquiry.customer.email}.`);
+      } else if (res.status === 'FAILED') {
+        setError(`Gmail SMTP failed (${res.error ?? 'delivery error'}). Opening Gmail draft fallback is available in Notifications.`);
       } else {
         window.open(res.composeUrl, '_blank', 'noopener,noreferrer');
         flashNotice(`Opened Gmail draft for ${enquiry.customer.email} and logged in Email History.`);
@@ -467,7 +492,7 @@ export const EnquiryDetail: React.FC = () => {
     customerEmail: enquiry.customer.email,
     bomCount: enquiry.bomItems.length,
     aiExtracted: enquiry.aiExtracted,
-    notesAndDrawingText: `${enquiry.notes ?? ''} ${drawingText} ${enquiry.drawingNotes ?? ''}`,
+    notesAndDrawingText: `${enquiry.title} ${enquiry.notes ?? ''} ${drawingText} ${enquiry.drawingNotes ?? ''}`,
   });
 
   return (
@@ -538,11 +563,10 @@ export const EnquiryDetail: React.FC = () => {
           return (
             <div
               key={label}
-              className={`rounded-lg px-2 py-2 text-center text-[11px] font-bold border ${
-                active
+              className={`rounded-lg px-2 py-2 text-center text-[11px] font-bold border ${active
                   ? 'bg-nexora-navy text-white border-nexora-navy'
                   : 'bg-white text-slate-400 border-slate-200'
-              }`}
+                }`}
             >
               {label}
             </div>
@@ -780,11 +804,10 @@ export const EnquiryDetail: React.FC = () => {
         {/* Extraction Verification Report */}
         {lastExtraction && (
           <div
-            className={`rounded-xl border p-4 text-xs space-y-2 ${
-              lastExtraction.confidence === 'COMPLETE'
+            className={`rounded-xl border p-4 text-xs space-y-2 ${lastExtraction.confidence === 'COMPLETE'
                 ? 'border-emerald-200 bg-emerald-50/70 text-emerald-900'
                 : 'border-amber-200 bg-amber-50/70 text-amber-900'
-            }`}
+              }`}
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <strong className="uppercase tracking-wider">
@@ -862,11 +885,111 @@ export const EnquiryDetail: React.FC = () => {
                     />
                   </td>
                   <td className="px-3 py-2 font-mono text-slate-600">
-                    {item.lengthMm}×{item.widthMm}×{item.thicknessMm}
+                    {canEditBom ? (
+                      <div className="flex items-center gap-1">
+                        <input
+                          type="number"
+                          min={0}
+                          step="any"
+                          value={item.lengthMm}
+                          onChange={(e) => {
+                            const copy = [...bomItems];
+                            copy[idx] = { ...item, lengthMm: Number(e.target.value) || 0 };
+                            setBomItems(copy);
+                          }}
+                          className="w-12 rounded border border-slate-200 px-1 py-0.5 text-center"
+                          title="Length (mm)"
+                        />
+                        ×
+                        <input
+                          type="number"
+                          min={0}
+                          step="any"
+                          value={item.widthMm}
+                          onChange={(e) => {
+                            const copy = [...bomItems];
+                            copy[idx] = { ...item, widthMm: Number(e.target.value) || 0 };
+                            setBomItems(copy);
+                          }}
+                          className="w-12 rounded border border-slate-200 px-1 py-0.5 text-center"
+                          title="Width / OD (mm)"
+                        />
+                        ×
+                        <input
+                          type="number"
+                          min={0}
+                          step="any"
+                          value={item.thicknessMm}
+                          onChange={(e) => {
+                            const copy = [...bomItems];
+                            copy[idx] = { ...item, thicknessMm: Number(e.target.value) || 0 };
+                            setBomItems(copy);
+                          }}
+                          className="w-12 rounded border border-slate-200 px-1 py-0.5 text-center"
+                          title="Thickness / ID (mm)"
+                        />
+                      </div>
+                    ) : (
+                      `${item.lengthMm}×${item.widthMm}×${item.thicknessMm}`
+                    )}
                   </td>
-                  <td className="px-3 py-2 font-semibold text-slate-800">{item.qtyPerUnit}</td>
-                  <td className="px-3 py-2 font-mono text-slate-700">{item.unitWeightKg}</td>
-                  <td className="px-3 py-2 text-slate-700">{item.scrapPct}%</td>
+                  <td className="px-3 py-2 font-semibold text-slate-800">
+                    {canEditBom ? (
+                      <input
+                        type="number"
+                        min={1}
+                        value={item.qtyPerUnit}
+                        onChange={(e) => {
+                          const copy = [...bomItems];
+                          copy[idx] = { ...item, qtyPerUnit: Math.max(1, Number(e.target.value) || 1) };
+                          setBomItems(copy);
+                        }}
+                        className="w-12 rounded border border-slate-200 px-1 py-0.5 text-center"
+                      />
+                    ) : (
+                      item.qtyPerUnit
+                    )}
+                  </td>
+                  <td className="px-3 py-2 font-mono text-slate-700">
+                    {canEditBom ? (
+                      <input
+                        type="number"
+                        min={0}
+                        step="any"
+                        value={item.unitWeightKg}
+                        onChange={(e) => {
+                          const copy = [...bomItems];
+                          copy[idx] = { ...item, unitWeightKg: Math.max(0, Number(e.target.value) || 0) };
+                          setBomItems(copy);
+                        }}
+                        className="w-14 rounded border border-slate-200 px-1 py-0.5 text-center"
+                      />
+                    ) : (
+                      item.unitWeightKg
+                    )}
+                  </td>
+                  <td className="px-3 py-2 text-slate-700">
+                    {canEditBom ? (
+                      <input
+                        type="number"
+                        min={0}
+                        max={95}
+                        step="any"
+                        value={item.scrapPct}
+                        onChange={(e) => {
+                          const copy = [...bomItems];
+                          copy[idx] = {
+                            ...item,
+                            scrapPct: Math.min(95, Math.max(0, Number(e.target.value) || 0)),
+                          };
+                          setBomItems(copy);
+                        }}
+                        className="w-12 rounded border border-slate-200 px-1 py-0.5 text-center"
+                      />
+                    ) : (
+                      `${item.scrapPct}%`
+                    )}
+                  </td>
                   {canEditBom && (
                     <td className="px-3 py-2 text-right">
                       <button
@@ -1200,11 +1323,10 @@ export const EnquiryDetail: React.FC = () => {
         {/* Strict Pre-Quotation Error & Accuracy Check */}
         {(quoteValidation.errors.length > 0 || quoteValidation.warnings.length > 0) && (
           <div
-            className={`rounded-xl border p-4 text-xs space-y-1.5 ${
-              quoteValidation.errors.length > 0
+            className={`rounded-xl border p-4 text-xs space-y-1.5 ${quoteValidation.errors.length > 0
                 ? 'border-rose-200 bg-rose-50 text-rose-900'
                 : 'border-amber-200 bg-amber-50 text-amber-900'
-            }`}
+              }`}
           >
             <p className="flex items-center gap-1.5 font-bold">
               <AlertCircle className="h-4 w-4 shrink-0" />

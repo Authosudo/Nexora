@@ -19,7 +19,7 @@ export const AuditLog: React.FC = () => {
       .catch((err) => setError(err instanceof Error ? err.message : 'Failed to load audit log.'));
   };
 
-  useEffect(load, [currentUser, token, mode]);
+  useEffect(load, [currentUser?.id, currentUser?.workspaceId, currentUser?.role, token, mode]);
 
   if (!currentUser) return null;
 

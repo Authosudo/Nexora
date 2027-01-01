@@ -110,6 +110,10 @@ router.post('/', async (req: Request, res: Response) => {
 
     res.status(201).json({ user: sanitizeUser(user) });
   } catch (err) {
+    if ((err as { code?: string }).code === 'P2002') {
+      res.status(409).json({ error: 'An account with this email already exists.' });
+      return;
+    }
     console.error('POST /users error:', err);
     res.status(500).json({ error: 'Failed to create team member.' });
   }

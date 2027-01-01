@@ -65,9 +65,18 @@ router.post('/', async (req: Request, res: Response) => {
 
 router.patch('/:id/read', async (req: Request, res: Response) => {
   const id = String(req.params.id);
+  const { workspaceId, id: userId, role } = req.user!;
   try {
     const existing = await prisma.notification.findFirst({
-      where: { id, workspaceId: req.user!.workspaceId },
+      where: {
+        id,
+        workspaceId,
+        OR: [
+          { recipientId: userId },
+          { recipientId: null, recipientRole: role },
+          { recipientId: null, recipientRole: null },
+        ],
+      },
     });
     if (!existing) {
       res.status(404).json({ error: 'Notification not found.' });
@@ -108,9 +117,18 @@ router.post('/read-all', async (req: Request, res: Response) => {
 
 router.delete('/:id', async (req: Request, res: Response) => {
   const id = String(req.params.id);
+  const { workspaceId, id: userId, role } = req.user!;
   try {
     const existing = await prisma.notification.findFirst({
-      where: { id, workspaceId: req.user!.workspaceId },
+      where: {
+        id,
+        workspaceId,
+        OR: [
+          { recipientId: userId },
+          { recipientId: null, recipientRole: role },
+          { recipientId: null, recipientRole: null },
+        ],
+      },
     });
     if (!existing) {
       res.status(404).json({ error: 'Notification not found.' });

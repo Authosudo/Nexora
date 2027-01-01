@@ -1,4 +1,5 @@
 import { Router, Request, Response } from 'express';
+import { Role } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '../lib/prisma';
 import { authenticateToken } from '../middleware/auth';
@@ -24,12 +25,12 @@ const sendEmailSchema = z.object({
 });
 
 router.get('/status', async (req: Request, res: Response) => {
-  const { workspaceId, id: userId } = req.user!;
+  const { workspaceId, id: userId, role } = req.user!;
   try {
     const [connection, logs] = await Promise.all([
       prisma.gmailConnection.findUnique({ where: { userId } }),
       prisma.emailLog.findMany({
-        where: { workspaceId },
+        where: role === Role.ADMIN ? { workspaceId } : { workspaceId, senderId: userId },
         orderBy: { createdAt: 'desc' },
         take: 40,
       }),

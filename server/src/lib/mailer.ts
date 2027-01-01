@@ -16,6 +16,10 @@ export function buildGmailComposeUrl(to: string, subject: string, body: string):
   return `https://mail.google.com/mail/?${params.toString()}`;
 }
 
+function sanitizeHeaderValue(value: string): string {
+  return value.replace(/[\r\n"]/g, '').trim();
+}
+
 export async function sendEmailViaGmail(input: {
   fromDisplay?: string;
   to: string;
@@ -41,10 +45,11 @@ export async function sendEmailViaGmail(input: {
       },
     });
 
+    const safeDisplay = input.fromDisplay ? sanitizeHeaderValue(input.fromDisplay) : '';
     await transporter.sendMail({
-      from: input.fromDisplay ? `"${input.fromDisplay}" <${env.smtpUser}>` : env.smtpUser,
-      to: input.to,
-      subject: input.subject,
+      from: safeDisplay ? `"${safeDisplay}" <${env.smtpUser}>` : env.smtpUser,
+      to: sanitizeHeaderValue(input.to),
+      subject: input.subject.replace(/[\r\n]/g, ' '),
       text: input.body,
     });
 

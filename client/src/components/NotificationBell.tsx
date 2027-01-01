@@ -30,7 +30,12 @@ export const NotificationBell: React.FC = () => {
   useEffect(() => {
     load();
     const timer = window.setInterval(load, 8000);
-    return () => window.clearInterval(timer);
+    const onRefresh = () => load();
+    window.addEventListener('nexora:notifications-updated', onRefresh);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('nexora:notifications-updated', onRefresh);
+    };
   }, [currentUser?.id, currentUser?.workspaceId, token, mode]);
 
   useEffect(() => {

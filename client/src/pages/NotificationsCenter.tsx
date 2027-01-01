@@ -126,13 +126,19 @@ export const NotificationsCenter: React.FC = () => {
       const res = await sendGmailEmail(compose, mode, token, currentUser);
       if (res.status === 'SENT') {
         setNotice(`Email sent directly via Gmail SMTP to ${compose.toEmail}.`);
+        setCompose({ toEmail: '', subject: '', body: '' });
+      } else if (res.status === 'FAILED') {
+        setLastComposeUrl(res.composeUrl);
+        setError(
+          `Gmail SMTP failed (${res.error ?? 'delivery error'}). You can open the draft directly in Gmail below.`
+        );
       } else {
         setLastComposeUrl(res.composeUrl);
         setNotice(
           `Logged in Email History. Click "Open in Gmail" below to dispatch directly from your Gmail account.`
         );
+        setCompose({ toEmail: '', subject: '', body: '' });
       }
-      setCompose({ toEmail: '', subject: '', body: '' });
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to send email.');

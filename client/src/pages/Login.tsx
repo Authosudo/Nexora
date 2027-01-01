@@ -62,6 +62,9 @@ export const Login: React.FC = () => {
   const switchOption = (next: LoginOption) => {
     setOption(next);
     setSelectedProvider(null);
+    setPassword('');
+    setConfirmPassword('');
+    setShowPassword(false);
     setError(null);
   };
 

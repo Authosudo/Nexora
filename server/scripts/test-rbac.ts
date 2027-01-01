@@ -149,6 +149,17 @@ async function run() {
       401
     );
 
+    // Forged/invalid role in JWT -> 401
+    const forgedRoleToken = jwt.sign(
+      { id: 'test-bad-role', email: 'bad@nexora.ai', role: 'SUPERADMIN', workspaceId: 'ws-a' },
+      env.jwtSecret,
+      { expiresIn: '1h' }
+    );
+    assert.equal(
+      (await request(server, 'GET', '/api/enquiries', { Authorization: `Bearer ${forgedRoleToken}` })).status,
+      401
+    );
+
     const estAuth = { Authorization: `Bearer ${makeToken(Role.ESTIMATOR)}` };
     const salesAuth = { Authorization: `Bearer ${makeToken(Role.SALES)}` };
     const viewerAuth = { Authorization: `Bearer ${makeToken(Role.VIEWER)}` };
@@ -266,6 +277,52 @@ async function run() {
       aiExtracted: true,
     });
     assert.equal(goodQuote.isValid, true);
+
+    // Regression tests for specExtractor regex fixes:
+    // 1) "inch" unit must convert correctly (x25.4mm), not stop at "in"
+    const inchRes = extractSpecsFromText({
+      title: 'Inch Plate',
+      drawingText: '10 inch x 5 inch x 0.5 inch, SS 304',
+      enquiryQuantity: 1,
+      materialsMaster: master,
+    });
+    assert.equal(inchRes.dimensions.lengthMm, 254);
+    assert.equal(inchRes.dimensions.widthMm, 127);
+    assert.equal(inchRes.dimensions.thicknessMm, 12.7);
+
+    // 2) Hollow tube without "=" or ":" separators (OD 120 ID 80 L 200)
+    const tubeRes = extractSpecsFromText({
+      title: 'Spacer Bush',
+      drawingText: 'OD 120 ID 80 L 200, EN8',
+      enquiryQuantity: 10,
+      materialsMaster: master,
+    });
+    assert.equal(tubeRes.dimensions.shape, 'HOLLOW_TUBE');
+    assert.equal(tubeRes.dimensions.outerDiameterMm, 120);
+    assert.equal(tubeRes.dimensions.innerDiameterMm, 80);
+    assert.equal(tubeRes.dimensions.lengthMm, 200);
+
+    // 3) "Ms. Priya" / "20 ms" must NOT falsely match Mild Steel
+    const falseMs = extractSpecsFromText({
+      title: 'Relay Cover',
+      drawingText: 'Contact Ms. Priya, response time 20 ms',
+      enquiryQuantity: 5,
+      materialsMaster: master,
+    });
+    assert.equal(falseMs.materialName, null);
+
+    // 4) validateQuotationData rejects null subtotal when unit price > 0
+    const nullSubtotal = validateQuotationData({
+      partNumber: 'P-1',
+      quantity: 10,
+      finalUnitPrice: 500,
+      finalTotalPrice: null,
+      gstPct: 18,
+      customerEmail: 'buyer@co.com',
+      bomCount: 1,
+      aiExtracted: true,
+    });
+    assert.equal(nullSubtotal.isValid, false);
 
     console.log('ALL RBAC, MASKING, SPEC EXTRACTION & QUOTATION VALIDATION TESTS PASSED!');
   } finally {

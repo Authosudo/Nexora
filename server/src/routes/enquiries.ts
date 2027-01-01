@@ -351,22 +351,24 @@ router.post(
         materialsMaster,
       });
 
-      await prisma.bomItem.deleteMany({ where: { enquiryId: id } });
-      const updated = await prisma.enquiry.update({
-        where: { id },
-        data: {
-          drawingName,
-          drawingNotes: extraction.summary,
-          aiExtracted: extraction.confidence !== 'NEEDS_REVIEW',
-          dimensionsJson: JSON.stringify(extraction.dimensions),
-          ...(extraction.estimatedMaterialCostPerUnit !== null
-            ? { materialCost: extraction.estimatedMaterialCostPerUnit }
-            : {}),
-          currentStep: Math.max(existing.currentStep, 6),
-          status: existing.status === 'DRAFT' ? 'IN_PROGRESS' : existing.status,
-          ...(extraction.bomItems.length > 0 ? { bomItems: { create: extraction.bomItems } } : {}),
-        },
-        include: INCLUDE_FULL,
+      const updated = await prisma.$transaction(async (tx) => {
+        await tx.bomItem.deleteMany({ where: { enquiryId: id } });
+        return tx.enquiry.update({
+          where: { id },
+          data: {
+            drawingName,
+            drawingNotes: extraction.summary,
+            aiExtracted: extraction.confidence !== 'NEEDS_REVIEW',
+            dimensionsJson: JSON.stringify(extraction.dimensions),
+            ...(extraction.estimatedMaterialCostPerUnit !== null
+              ? { materialCost: extraction.estimatedMaterialCostPerUnit }
+              : {}),
+            currentStep: Math.max(existing.currentStep, 6),
+            status: existing.status === 'DRAFT' ? 'IN_PROGRESS' : existing.status,
+            ...(extraction.bomItems.length > 0 ? { bomItems: { create: extraction.bomItems } } : {}),
+          },
+          include: INCLUDE_FULL,
+        });
       });
 
       await recordAuditLog({
@@ -416,21 +418,23 @@ router.put('/:id/bom', authorizeRoles(Role.ADMIN, Role.ESTIMATOR), async (req: R
       return;
     }
 
-    await prisma.bomItem.deleteMany({ where: { enquiryId: id } });
-    const updated = await prisma.enquiry.update({
-      where: { id },
-      data: {
-        drawingName: parsed.data.drawingName,
-        drawingNotes: parsed.data.drawingNotes,
-        aiExtracted: parsed.data.aiExtracted ?? false,
-        dimensionsJson: parsed.data.dimensionsJson,
-        currentStep: Math.max(existing.currentStep, 6),
-        status: existing.status === 'DRAFT' ? 'IN_PROGRESS' : existing.status,
-        bomItems: {
-          create: parsed.data.bomItems,
+    const updated = await prisma.$transaction(async (tx) => {
+      await tx.bomItem.deleteMany({ where: { enquiryId: id } });
+      return tx.enquiry.update({
+        where: { id },
+        data: {
+          drawingName: parsed.data.drawingName,
+          drawingNotes: parsed.data.drawingNotes,
+          aiExtracted: parsed.data.aiExtracted ?? false,
+          dimensionsJson: parsed.data.dimensionsJson,
+          currentStep: Math.max(existing.currentStep, 6),
+          status: existing.status === 'DRAFT' ? 'IN_PROGRESS' : existing.status,
+          bomItems: {
+            create: parsed.data.bomItems,
+          },
         },
-      },
-      include: INCLUDE_FULL,
+        include: INCLUDE_FULL,
+      });
     });
 
     await recordAuditLog({
@@ -472,10 +476,6 @@ router.put(
       }
 
       const { processCosts, ...costNumbers } = parsed.data;
-      if (processCosts) {
-        await prisma.processCost.deleteMany({ where: { enquiryId: id } });
-      }
-
       const baseCost =
         costNumbers.materialCost +
         costNumbers.machineCost +
@@ -485,17 +485,22 @@ router.put(
       const finalUnitPrice = Math.round(withOverhead * (1 + costNumbers.profitMarginPct / 100));
       const finalTotalPrice = finalUnitPrice * existing.quantity;
 
-      const updated = await prisma.enquiry.update({
-        where: { id },
-        data: {
-          ...costNumbers,
-          finalUnitPrice,
-          finalTotalPrice,
-          currentStep: Math.max(existing.currentStep, 7),
-          status: existing.status === 'QUOTED' || existing.status === 'WON' ? existing.status : 'COSTED',
-          ...(processCosts ? { processCosts: { create: processCosts } } : {}),
-        },
-        include: INCLUDE_FULL,
+      const updated = await prisma.$transaction(async (tx) => {
+        if (processCosts) {
+          await tx.processCost.deleteMany({ where: { enquiryId: id } });
+        }
+        return tx.enquiry.update({
+          where: { id },
+          data: {
+            ...costNumbers,
+            finalUnitPrice,
+            finalTotalPrice,
+            currentStep: Math.max(existing.currentStep, 7),
+            status: existing.status === 'QUOTED' || existing.status === 'WON' ? existing.status : 'COSTED',
+            ...(processCosts ? { processCosts: { create: processCosts } } : {}),
+          },
+          include: INCLUDE_FULL,
+        });
       });
 
       await recordAuditLog({

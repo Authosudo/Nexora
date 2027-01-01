@@ -58,14 +58,19 @@ export const Enquiries: React.FC = () => {
     fetchCustomers(mode, token, currentUser.workspaceId)
       .then((list) => {
         setCustomers(list);
-        if (list.length > 0 && !selectedCustomerId) {
-          setSelectedCustomerId(list[0].id);
+        if (list.length === 0) {
+          setUseExistingCustomer(false);
+          setSelectedCustomerId('');
+        } else {
+          setSelectedCustomerId((prev) =>
+            prev && list.some((c) => c.id === prev) ? prev : list[0].id
+          );
         }
       })
       .catch(() => {});
   };
 
-  useEffect(load, [currentUser, token, mode]);
+  useEffect(load, [currentUser?.id, currentUser?.workspaceId, currentUser?.role, token, mode]);
 
   if (!currentUser) return null;
 

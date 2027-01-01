@@ -35,7 +35,14 @@ export async function authenticateToken(req: Request, res: Response, next: NextF
 
   try {
     const decoded = jwt.verify(token, env.jwtSecret) as AuthUserPayload;
-    if (!decoded?.id || !decoded?.email || !decoded?.role || !decoded?.workspaceId) {
+    const validRoles = Object.values(Role) as string[];
+    if (
+      !decoded?.id ||
+      !decoded?.email ||
+      !decoded?.role ||
+      !decoded?.workspaceId ||
+      !validRoles.includes(decoded.role)
+    ) {
       res.status(401).json({ error: 'Invalid authentication token payload.' });
       return;
     }

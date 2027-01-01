@@ -52,7 +52,7 @@ const KNOWN_DENSITIES: Array<{ pattern: RegExp; name: string; density: number; d
   { pattern: /\baluminium|\baluminum/i, name: 'Aluminium', density: 2.7, defaultScrap: 12 },
   { pattern: /\ben\s*[-]?\s*8\b/i, name: 'EN8 Alloy Steel', density: 7.85, defaultScrap: 10 },
   { pattern: /\ben\s*[-]?\s*24\b/i, name: 'EN24 Alloy Steel', density: 7.85, defaultScrap: 10 },
-  { pattern: /\bis\s*2062|\bms\b|\bmild\s*steel|\bcarbon\s*steel|\be250/i, name: 'IS 2062 Mild Steel', density: 7.85, defaultScrap: 6 },
+  { pattern: /\bis\s*2062|\bmild\s*steel|\bcarbon\s*steel|\be250|\bms\s+(?:plate|sheet|bar|rod|pipe|flat|bracket|steel|angle|channel)\b/i, name: 'IS 2062 Mild Steel', density: 7.85, defaultScrap: 6 },
   { pattern: /\bbrass|\bcuzn/i, name: 'Brass', density: 8.47, defaultScrap: 9 },
   { pattern: /\bcopper|\bcu\b/i, name: 'Copper', density: 8.96, defaultScrap: 8 },
   { pattern: /\bcast\s*iron|\bci\b/i, name: 'Cast Iron', density: 7.2, defaultScrap: 10 },
@@ -146,21 +146,21 @@ export function extractSpecsFromText(input: {
   let outerDiameterMm: number | null = null;
   let innerDiameterMm: number | null = null;
 
-  const odMatch = combined.match(/\bOD\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|in|inch)?/i);
-  const idMatch = combined.match(/\bID\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|in|inch)?/i);
+  const odMatch = combined.match(/\bOD\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|inches|inch|in)?/i);
+  const idMatch = combined.match(/\bID\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|inches|inch|in)?/i);
   const diaMatch = combined.match(
-    /(?:Ø|⌀|\bdia(?:meter)?\b)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|in|inch)?/i
+    /(?:Ø|⌀|\bdia(?:meter)?\b)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|inches|inch|in)?/i
   );
-  const lLabel = combined.match(/\b(?:L|len(?:gth)?)\s*[:=]\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|in|inch)?/i);
-  const wLabel = combined.match(/\b(?:W|width)\s*[:=]\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|in|inch)?/i);
+  const lLabel = combined.match(/\b(?:L|len(?:gth)?)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|inches|inch|in)?/i);
+  const wLabel = combined.match(/\b(?:W|width)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|inches|inch|in)?/i);
   const tLabel = combined.match(
-    /\b(?:T|H|thick(?:ness)?|height)\s*[:=]\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|in|inch)?/i
+    /\b(?:T|H|thick(?:ness)?|height)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|inches|inch|in)?/i
   );
   const triple = combined.match(
-    /(\d+(?:\.\d+)?)\s*(mm|cm|m|in|inch)?\s*[x×*]\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|in|inch)?\s*[x×*]\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|in|inch)?/i
+    /(\d+(?:\.\d+)?)\s*(mm|cm|m|inches|inch|in)?\s*[x×*]\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|inches|inch|in)?\s*[x×*]\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|inches|inch|in)?/i
   );
   const cylPair = combined.match(
-    /(?:Ø|⌀|\bdia(?:meter)?\b|\bOD\b)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|in|inch)?\s*[x×*]\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|in|inch)?/i
+    /(?:Ø|⌀|\bdia(?:meter)?\b|\bOD\b)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|inches|inch|in)?\s*[x×*]\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|inches|inch|in)?/i
   );
 
   if (odMatch && idMatch && lLabel) {
@@ -389,11 +389,12 @@ export function validateQuotationData(input: {
   }
   if (
     input.finalUnitPrice !== null &&
-    input.finalTotalPrice !== null &&
-    Math.abs(input.finalUnitPrice * input.quantity - input.finalTotalPrice) > 1
+    (input.finalTotalPrice === null ||
+      !Number.isFinite(input.finalTotalPrice) ||
+      Math.abs(input.finalUnitPrice * input.quantity - input.finalTotalPrice) > 1)
   ) {
     errors.push(
-      `Arithmetic mismatch: Unit Price (₹${input.finalUnitPrice}) × Qty (${input.quantity}) ≠ Subtotal (₹${input.finalTotalPrice}). Re-save Step 7 costing.`
+      `Arithmetic mismatch: Unit Price (₹${input.finalUnitPrice}) × Qty (${input.quantity}) ≠ Subtotal (₹${input.finalTotalPrice ?? 0}). Re-save Step 7 costing.`
     );
   }
   if (!Number.isFinite(input.gstPct) || input.gstPct < 0 || input.gstPct > 50) {

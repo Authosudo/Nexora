@@ -32,7 +32,7 @@ export const Materials: React.FC = () => {
       .catch((err) => setError(err instanceof Error ? err.message : 'Failed to load materials.'));
   };
 
-  useEffect(load, [currentUser, mode, token]);
+  useEffect(load, [currentUser?.id, currentUser?.workspaceId, mode, token]);
 
   if (!currentUser) return null;
 
