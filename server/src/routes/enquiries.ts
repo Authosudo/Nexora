@@ -7,7 +7,33 @@ import { sanitizeEnquiryForRole } from '../utils/sanitize';
 import { recordAuditLog } from '../lib/audit';
 import { createNotificationSafe } from '../lib/notify';
 import { extractSpecsFromDrawingWithVision } from '../lib/visionExtractor';
-import { validateQuotationData } from '../lib/specExtractor';
+import { extractSpecsFromText, validateQuotationData, type CadGeometryHint } from '../lib/specExtractor';
+
+const cadGeometrySchema = z
+  .object({
+    source: z.enum([
+      'GEMINI_VISION',
+      'TEXT_PARSER',
+      'DXF_PARSER',
+      'STEP_PARSER',
+      'IGES_PARSER',
+      'STL_PARSER',
+      'OBJ_PARSER',
+      'SVG_PARSER',
+      'CAD_BINARY',
+    ]),
+    fileName: z.string().min(1).max(260),
+    family: z.string().min(1).max(120),
+    lengthMm: z.number().positive().finite().nullable(),
+    widthMm: z.number().positive().finite().nullable(),
+    thicknessMm: z.number().positive().finite().nullable(),
+    unitLabel: z.string().max(60).nullable().optional(),
+    partNames: z.array(z.string().max(120)).max(30).optional(),
+    detailNote: z.string().max(600).nullable().optional(),
+    fileSizeBytes: z.number().nonnegative().finite().nullable().optional(),
+  })
+  .optional()
+  .nullable();
 
 const router = Router();
 router.use(authenticateToken);
@@ -151,6 +177,25 @@ router.post(
         customerId = customer.id;
       }
 
+      const materialsMaster = await prisma.material.findMany({
+        where: { workspaceId: req.user!.workspaceId },
+        select: {
+          code: true,
+          name: true,
+          category: true,
+          density: true,
+          ratePerKg: true,
+          scrapPct: true,
+        },
+      });
+      const autoSpec = extractSpecsFromText({
+        title: parsed.data.title,
+        description: parsed.data.notes ?? null,
+        enquiryQuantity: parsed.data.quantity,
+        materialsMaster,
+      });
+      const hasAutoBom = autoSpec.bomItems.length > 0;
+
       const enquiryNo = `ENQ-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
       const enquiry = await prisma.enquiry.create({
         data: {
@@ -161,7 +206,19 @@ router.post(
           quantity: parsed.data.quantity,
           targetDate: parsed.data.targetDate ? new Date(parsed.data.targetDate) : null,
           notes: parsed.data.notes ?? null,
-          currentStep: 4,
+          currentStep: hasAutoBom ? 6 : 4,
+          status: hasAutoBom ? 'IN_PROGRESS' : 'DRAFT',
+          ...(hasAutoBom
+            ? {
+                drawingNotes: autoSpec.summary,
+                aiExtracted: autoSpec.confidence !== 'NEEDS_REVIEW',
+                dimensionsJson: JSON.stringify(autoSpec.dimensions),
+                ...(autoSpec.estimatedMaterialCostPerUnit !== null
+                  ? { materialCost: autoSpec.estimatedMaterialCostPerUnit }
+                  : {}),
+                bomItems: { create: autoSpec.bomItems },
+              }
+            : {}),
           customerId: customerId!,
           createdById: req.user!.id,
         },
@@ -318,6 +375,9 @@ router.post(
       typeof req.body?.imageBase64 === 'string' ? req.body.imageBase64 : null;
     const imageMimeType =
       typeof req.body?.imageMimeType === 'string' ? req.body.imageMimeType : null;
+    const cadParsed = cadGeometrySchema.safeParse(req.body?.cadGeometry);
+    const cadGeometry: CadGeometryHint | null =
+      cadParsed.success && cadParsed.data ? (cadParsed.data as CadGeometryHint) : null;
 
     try {
       const existing = await prisma.enquiry.findFirst({
@@ -349,6 +409,7 @@ router.post(
         imageMimeType,
         enquiryQuantity: existing.quantity,
         materialsMaster,
+        cadGeometry,
       });
 
       const updated = await prisma.$transaction(async (tx) => {

@@ -2,6 +2,7 @@ import { roleCan } from '../config/permissions';
 import {
   extractSpecsFromText,
   validateQuotationData,
+  type CadGeometryHint,
   type ExtractedSpecResult,
 } from '../lib/specExtractor';
 import type {
@@ -659,6 +660,14 @@ export async function createEnquiry(
   if (!customerObj) throw new Error('Customer information is required.');
 
   const list = getLocalEnquiries(user.workspaceId);
+  const materialsMaster = getLocalMaterials(user.workspaceId);
+  const autoSpec = extractSpecsFromText({
+    title: input.title,
+    description: input.notes ?? null,
+    enquiryQuantity: input.quantity,
+    materialsMaster,
+  });
+  const hasAutoBom = autoSpec.bomItems.length > 0;
   const now = new Date().toISOString();
   const newEnq: Enquiry = {
     id: `enq-${Date.now()}`,
@@ -668,11 +677,16 @@ export async function createEnquiry(
     partNumber: input.partNumber,
     quantity: input.quantity,
     targetDate: input.targetDate || null,
-    status: 'DRAFT',
-    currentStep: 4,
+    status: hasAutoBom ? 'IN_PROGRESS' : 'DRAFT',
+    currentStep: hasAutoBom ? 6 : 4,
     notes: input.notes || '',
-    aiExtracted: false,
-    materialCost: 0,
+    drawingNotes: hasAutoBom ? autoSpec.summary : undefined,
+    aiExtracted: hasAutoBom ? autoSpec.confidence !== 'NEEDS_REVIEW' : false,
+    dimensionsJson: hasAutoBom ? JSON.stringify(autoSpec.dimensions) : undefined,
+    materialCost:
+      hasAutoBom && autoSpec.estimatedMaterialCostPerUnit !== null
+        ? autoSpec.estimatedMaterialCostPerUnit
+        : 0,
     machineCost: 0,
     labourCost: 0,
     toolingCost: 0,
@@ -681,7 +695,7 @@ export async function createEnquiry(
     finalUnitPrice: 0,
     finalTotalPrice: 0,
     customer: customerObj,
-    bomItems: [],
+    bomItems: hasAutoBom ? autoSpec.bomItems : [],
     processCosts: [],
     quotations: [],
     createdById: user.id,
@@ -836,6 +850,7 @@ export async function runAiExtraction(
     drawingText?: string;
     imageBase64?: string | null;
     imageMimeType?: string | null;
+    cadGeometry?: CadGeometryHint | null;
   },
   mode: AuthMode,
   token: string | null,
@@ -868,6 +883,7 @@ export async function runAiExtraction(
     enquiryQuantity: existing.quantity,
     materialsMaster,
     hasUnparsedImage: Boolean(payload.imageBase64 && payload.imageMimeType),
+    cadGeometry: payload.cadGeometry ?? null,
   });
 
   const updated: Enquiry = {

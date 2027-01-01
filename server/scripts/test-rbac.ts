@@ -7,8 +7,19 @@ import { env } from '../src/config/env';
 import { hasPermission } from '../src/lib/permissions';
 import { sanitizeEnquiryForRole } from '../src/utils/sanitize';
 import {
+  buildMaterialRequirements,
+  classifyCadFile,
   computePartWeightKg,
+  detectDwgVersion,
   extractSpecsFromText,
+  extractTextFromPdfBuffer,
+  extractVerifiedHintsFromBinary,
+  parseDxfBoundingBox,
+  parseIgesContent,
+  parseObjContent,
+  parseStepContent,
+  parseStlBuffer,
+  parseSvgDimensions,
   validateQuotationData,
 } from '../src/lib/specExtractor';
 
@@ -324,7 +335,195 @@ async function run() {
     });
     assert.equal(nullSubtotal.isValid, false);
 
-    console.log('ALL RBAC, MASKING, SPEC EXTRACTION & QUOTATION VALIDATION TESTS PASSED!');
+    // 5) Multi-part automatic BOM generation scaled to order quantity
+    const multiSpec = extractSpecsFromText({
+      title: 'Bracket Assembly',
+      drawingText: [
+        'Base Plate: 200 x 100 x 10 mm, SS 304, 1 per unit',
+        'Side Gusset: 100 x 50 x 10 mm, SS 304, 2 per unit',
+        'Spacer Bush: OD 100 ID 60 L 100 mm, EN8, 2 per unit',
+      ].join('\n'),
+      enquiryQuantity: 10,
+      materialsMaster: master,
+    });
+    assert.equal(multiSpec.bomItems.length, 3);
+    assert.equal(multiSpec.bomItems[0].itemCode, 'BOM-01');
+    assert.equal(multiSpec.bomItems[1].qtyPerUnit, 2);
+    assert.equal(multiSpec.bomItems[2].qtyPerUnit, 2);
+    // SS304 net per assembly: 1.6 + 2 * 0.4 = 2.4 kg -> x10 units = 24 kg net, 8% scrap = 25.92 kg gross
+    const ssRow = multiSpec.materialSummary.find((r) => r.materialCode === 'MAT-SS304');
+    assert.ok(ssRow);
+    assert.equal(ssRow.totalPieces, 30);
+    assert.equal(ssRow.netWeightKg, 24);
+    assert.equal(ssRow.grossWeightKg, 25.92);
+    // Check rollup helper consistency directly
+    const directRollup = buildMaterialRequirements(multiSpec.bomItems, 10, master);
+    assert.equal(directRollup.totalMaterialCost, multiSpec.estimatedTotalMaterialCost);
+
+    // 6) ASCII DXF bounding box detection
+    const sampleDxf = ['0', 'SECTION', '9', '$EXTMIN', '10', '0', '20', '0', '30', '0', '9', '$EXTMAX', '10', '450', '20', '220', '30', '6', '0', 'ENDSEC'].join('\n');
+    const dxfBox = parseDxfBoundingBox(sampleDxf);
+    assert.ok(dxfBox);
+    assert.equal(dxfBox.lengthMm, 450);
+    assert.equal(dxfBox.widthMm, 220);
+    assert.equal(dxfBox.thicknessMm, 6);
+
+    // 7) DXF sentinel $EXTMIN/$EXTMAX fallback to ENTITIES section
+    const sentinelDxf = [
+      '0', 'SECTION', '9', '$EXTMIN', '10', '1E+20', '20', '1E+20', '30', '1E+20',
+      '9', '$EXTMAX', '10', '-1E+20', '20', '-1E+20', '30', '-1E+20', '0', 'ENDSEC',
+      '0', 'SECTION', '2', 'ENTITIES',
+      '0', 'LINE', '10', '0', '20', '0', '11', '300', '21', '120',
+      '0', 'CIRCLE', '10', '50', '20', '50', '40', '25',
+      '0', 'ENDSEC',
+    ].join('\n');
+    const fallbackBox = parseDxfBoundingBox(sentinelDxf);
+    assert.ok(fallbackBox);
+    assert.equal(fallbackBox.lengthMm, 300);
+    assert.equal(fallbackBox.widthMm, 120);
+
+    // 8) File classification + AutoCAD DWG binary header version check
+    assert.equal(classifyCadFile('housing.dwg').family, 'AutoCAD DWG');
+    assert.equal(classifyCadFile('flange.STEP').category, 'OPEN_CAD_3D');
+    assert.equal(classifyCadFile('cover.sldprt').category, 'PROPRIETARY_CAD');
+    assert.equal(classifyCadFile('model.customext').extension, 'customext');
+    const dwgBytes = new Uint8Array(Buffer.from('AC1032\0\0\0\0\0\0', 'ascii'));
+    assert.equal(detectDwgVersion(dwgBytes), 'AutoCAD 2018–2026 (AC1032)');
+    const dwgSpec = extractSpecsFromText({
+      title: 'Mystery DWG Housing',
+      drawingName: 'housing.dwg',
+      enquiryQuantity: 5,
+      materialsMaster: master,
+      cadGeometry: {
+        source: 'CAD_BINARY',
+        fileName: 'housing.dwg',
+        family: 'AutoCAD DWG — AutoCAD 2018–2026 (AC1032)',
+        lengthMm: null,
+        widthMm: null,
+        thicknessMm: null,
+        detailNote: 'Detected AutoCAD 2018–2026 (AC1032). Export DXF/STEP for auto-dimensioning.',
+      },
+    });
+    assert.equal(dwgSpec.source, 'CAD_BINARY');
+    assert.equal(dwgSpec.bomItems.length, 0);
+    assert.equal(dwgSpec.confidence, 'NEEDS_REVIEW');
+
+    // 9) STEP (ISO 10303-21) parser with mm bounds + PRODUCT names + inch conversion
+    const sampleStep = [
+      'ISO-10303-21;',
+      "HEADER;",
+      "ENDSEC;",
+      'DATA;',
+      "#1 = PRODUCT('P01','BaseBracket','',(#2));",
+      "#2 = PRODUCT('P02','SideRib','',(#2));",
+      "#10 = CARTESIAN_POINT('',(0.0,0.0,0.0));",
+      "#11 = CARTESIAN_POINT('',(250.0,140.0,12.5));",
+      "#20 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );",
+      'ENDSEC;',
+      'END-ISO-10303-21;',
+    ].join('\n');
+    const stepParsed = parseStepContent(sampleStep);
+    assert.ok(stepParsed);
+    assert.equal(stepParsed.lengthMm, 250);
+    assert.equal(stepParsed.widthMm, 140);
+    assert.equal(stepParsed.thicknessMm, 12.5);
+    assert.deepEqual(stepParsed.productNames, ['BaseBracket', 'SideRib']);
+    const stepSpec = extractSpecsFromText({
+      title: 'Step Assembly SS 304',
+      drawingName: 'asm.step',
+      drawingText: sampleStep,
+      enquiryQuantity: 4,
+      materialsMaster: master,
+    });
+    assert.equal(stepSpec.source, 'STEP_PARSER');
+    assert.equal(stepSpec.dimensions.lengthMm, 250);
+    assert.equal(stepSpec.bomItems.length, 1);
+
+    // 10) IGES parser (inch -> mm)
+    const pad72 = (s: string, sec: string, num: number) =>
+      `${s.padEnd(72, ' ')}${sec}${String(num).padStart(7, ' ')}`;
+    const sampleIges = [
+      pad72('1H,,1H;,2HIN;', 'G', 1),
+      pad72('110,0.0,0.0,0.0,10.0,5.0,1.0;', 'P', 1),
+    ].join('\n');
+    const igesParsed = parseIgesContent(sampleIges);
+    assert.ok(igesParsed);
+    assert.equal(igesParsed.lengthMm, 254);
+    assert.equal(igesParsed.widthMm, 127);
+    assert.equal(igesParsed.thicknessMm, 25.4);
+
+    // 11) Binary STL + ASCII STL mesh bounding-box parsers
+    const binStl = new ArrayBuffer(84 + 50);
+    const dv = new DataView(binStl);
+    dv.setUint32(80, 1, true); // 1 triangle
+    // vertex 1: (0, 0, 0)
+    dv.setFloat32(96, 0, true); dv.setFloat32(100, 0, true); dv.setFloat32(104, 0, true);
+    // vertex 2: (180, 0, 0)
+    dv.setFloat32(108, 180, true); dv.setFloat32(112, 0, true); dv.setFloat32(116, 0, true);
+    // vertex 3: (0, 95, 18)
+    dv.setFloat32(120, 0, true); dv.setFloat32(124, 95, true); dv.setFloat32(128, 18, true);
+    const stlBinParsed = parseStlBuffer(new Uint8Array(binStl));
+    assert.ok(stlBinParsed);
+    assert.equal(stlBinParsed.format, 'BINARY');
+    assert.equal(stlBinParsed.triangleCount, 1);
+    assert.equal(stlBinParsed.lengthMm, 180);
+    assert.equal(stlBinParsed.widthMm, 95);
+    assert.equal(stlBinParsed.thicknessMm, 18);
+
+    const asciiStl = Buffer.from(
+      'solid part\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 50 0 0\nvertex 0 30 8\nendloop\nendfacet\nendsolid part\n',
+      'utf8'
+    );
+    const stlAsciiParsed = parseStlBuffer(new Uint8Array(asciiStl));
+    assert.ok(stlAsciiParsed);
+    assert.equal(stlAsciiParsed.format, 'ASCII');
+    assert.equal(stlAsciiParsed.lengthMm, 50);
+    assert.equal(stlAsciiParsed.widthMm, 30);
+    assert.equal(stlAsciiParsed.thicknessMm, 8);
+
+    // 12) OBJ & SVG parsers
+    const objParsed = parseObjContent('v 0 0 0\nv 120 80 15\n');
+    assert.ok(objParsed);
+    assert.equal(objParsed.lengthMm, 120);
+    assert.equal(objParsed.widthMm, 80);
+    assert.equal(objParsed.thicknessMm, 15);
+
+    const svgParsed = parseSvgDimensions('<svg width="200mm" height="100mm"></svg>');
+    assert.ok(svgParsed);
+    assert.equal(svgParsed.lengthMm, 200);
+    assert.equal(svgParsed.widthMm, 100);
+
+    // 13) PDF embedded title-block text extraction + auto BOM detection
+    const miniPdf = Buffer.from(
+      '%PDF-1.4\n1 0 obj << /Length 80 >> stream\nBT (Base Plate: 250 x 120 x 8 mm, SS 304) Tj ET\nendstream\nendobj\n',
+      'latin1'
+    );
+    const pdfText = extractTextFromPdfBuffer(new Uint8Array(miniPdf));
+    assert.ok(pdfText.includes('250 x 120 x 8 mm'));
+    const pdfSpec = extractSpecsFromText({
+      title: 'PDF Drawing',
+      drawingName: 'plate.pdf',
+      drawingText: pdfText,
+      enquiryQuantity: 5,
+      materialsMaster: master,
+    });
+    assert.equal(pdfSpec.dimensions.lengthMm, 250);
+    assert.equal(pdfSpec.dimensions.widthMm, 120);
+    assert.equal(pdfSpec.dimensions.thicknessMm, 8);
+    assert.equal(pdfSpec.bomItems.length, 1);
+
+    // 14) Conservative binary CAD hint scanner (ASCII & UTF-16LE explicit unit strings only)
+    const binWithDim = Buffer.concat([
+      Buffer.from([0x41, 0x43, 0x31, 0x30, 0x33, 0x32, 0x00, 0x01, 0x02, 0x03]),
+      Buffer.from('Frame: 320 x 185 x 5 mm', 'utf8'),
+      Buffer.from([0x00, 0x00, 0xff, 0xfe]),
+      Buffer.from('noise 12 34 56', 'utf8'),
+    ]);
+    const binHints = extractVerifiedHintsFromBinary(new Uint8Array(binWithDim));
+    assert.ok(binHints.includes('320 x 185 x 5 mm'));
+    assert.ok(!binHints.includes('noise 12 34 56'));
+
+    console.log('ALL RBAC, MASKING, CAD PARSER, AUTO-DETECT & QUOTATION VALIDATION TESTS PASSED!');
   } finally {
     server.close();
   }

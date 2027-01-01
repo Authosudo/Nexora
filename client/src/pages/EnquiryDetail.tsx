@@ -22,10 +22,46 @@ import { MaskedValue } from '../components/MaskedValue';
 import { PermissionGate } from '../components/PermissionGate';
 import { StatusBadge } from '../components/StatusBadge';
 import { useAuth } from '../context/AuthContext';
-import { validateQuotationData, type ExtractedSpecResult } from '../lib/specExtractor';
+import {
+  buildMaterialRequirements,
+  classifyCadFile,
+  detectDwgVersion,
+  extractSpecsFromText,
+  extractTextFromPdfBuffer,
+  extractVerifiedHintsFromBinary,
+  parseDxfBoundingBox,
+  parseIgesContent,
+  parseObjContent,
+  parseStepContent,
+  parseStlBuffer,
+  parseSvgDimensions,
+  validateQuotationData,
+  type CadGeometryHint,
+  type ExtractedSpecResult,
+  type ExtractionSource,
+} from '../lib/specExtractor';
+
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+const SOURCE_LABELS: Record<ExtractionSource, string> = {
+  GEMINI_VISION: 'Gemini Vision AI',
+  DXF_PARSER: 'AutoCAD DXF Geometry Parser',
+  STEP_PARSER: 'STEP 3D CAD Parser',
+  IGES_PARSER: 'IGES 3D CAD Parser',
+  STL_PARSER: 'STL 3D Mesh Parser',
+  OBJ_PARSER: 'Wavefront OBJ Parser',
+  SVG_PARSER: 'SVG Vector Parser',
+  CAD_BINARY: 'CAD Metadata Inspector',
+  TEXT_PARSER: 'Engineering Spec Parser',
+};
 import {
   deleteEnquiry,
   fetchEnquiryById,
+  fetchMaterials,
   fetchSettings,
   generateQuotation,
   runAiExtraction,
@@ -40,6 +76,7 @@ import type {
   CompanySettings,
   Enquiry,
   EnquiryStatus,
+  Material,
   ProcessCost,
   Quotation,
 } from '../types';
@@ -57,6 +94,7 @@ export const EnquiryDetail: React.FC = () => {
   const { currentUser, token, mode, can } = useAuth();
   const [enquiry, setEnquiry] = useState<Enquiry | null>(null);
   const [settings, setSettings] = useState<CompanySettings | null>(null);
+  const [materialsMaster, setMaterialsMaster] = useState<Material[]>([]);
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -78,6 +116,15 @@ export const EnquiryDetail: React.FC = () => {
   const [drawingNotes, setDrawingNotes] = useState('');
   const [drawingText, setDrawingText] = useState('');
   const [attachedImage, setAttachedImage] = useState<{ dataUrl: string; mimeType: string } | null>(null);
+  const [attachedFileMeta, setAttachedFileMeta] = useState<{
+    name: string;
+    family: string;
+    sizeBytes: number;
+    status: 'parsed' | 'vision' | 'metadata';
+    note: string;
+  } | null>(null);
+  const [cadGeometry, setCadGeometry] = useState<CadGeometryHint | null>(null);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
   const [lastExtraction, setLastExtraction] = useState<ExtractedSpecResult | null>(null);
 
   // Step 7 Costing & Process Costs state
@@ -121,11 +168,13 @@ export const EnquiryDetail: React.FC = () => {
     if (!id || !currentUser) return;
     setLoading(true);
     try {
-      const [data, cfg] = await Promise.all([
+      const [data, cfg, mats] = await Promise.all([
         fetchEnquiryById(id, mode, token, currentUser),
         fetchSettings(mode, token, currentUser),
+        fetchMaterials(mode, token, currentUser.workspaceId),
       ]);
       setSettings(cfg);
+      setMaterialsMaster(mats);
       if (data) hydrateFromEnquiry(data);
       else setEnquiry(null);
     } catch (err) {
@@ -138,6 +187,9 @@ export const EnquiryDetail: React.FC = () => {
   useEffect(() => {
     setDrawingText('');
     setAttachedImage(null);
+    setAttachedFileMeta(null);
+    setCadGeometry(null);
+    setIsDraggingFile(false);
     setLastExtraction(null);
     setPreviewQuote(null);
     setNotice(null);
@@ -208,6 +260,24 @@ export const EnquiryDetail: React.FC = () => {
         currentUser
       );
       hydrateFromEnquiry(updated);
+      if (canEditBom && updated.bomItems.length === 0) {
+        const quickCheck = extractSpecsFromText({
+          title: metaForm.title.trim(),
+          description: metaForm.notes,
+          enquiryQuantity: Math.floor(qty),
+          materialsMaster,
+        });
+        if (quickCheck.bomItems.length > 0) {
+          await runExtractionWith({
+            drawingName: drawingName.trim() || `${metaForm.partNumber.trim()}_specs`,
+            drawingText,
+            imageBase64: attachedImage?.dataUrl ?? null,
+            imageMimeType: attachedImage?.mimeType ?? null,
+            cadGeometry,
+          });
+          return;
+        }
+      }
       flashNotice('Steps 1–4 enquiry specifications updated.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update enquiry.');
@@ -236,42 +306,19 @@ export const EnquiryDetail: React.FC = () => {
     }
   };
 
-  const handleFileAttach = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setDrawingName(file.name);
-    if (file.type.startsWith('image/') || file.type === 'application/pdf') {
-      const reader = new FileReader();
-      reader.onload = () => {
-        if (typeof reader.result === 'string') {
-          setAttachedImage({ dataUrl: reader.result, mimeType: file.type });
-        }
-      };
-      reader.readAsDataURL(file);
-    } else if (file.type.startsWith('text/') || file.name.endsWith('.csv') || file.name.endsWith('.txt')) {
-      const reader = new FileReader();
-      reader.onload = () => {
-        if (typeof reader.result === 'string') {
-          setDrawingText(reader.result.slice(0, 8000));
-        }
-      };
-      reader.readAsText(file);
-    }
-  };
-
-  const handleAiExtract = async () => {
+  const runExtractionWith = async (payload: {
+    drawingName: string;
+    drawingText: string;
+    imageBase64: string | null;
+    imageMimeType: string | null;
+    cadGeometry?: CadGeometryHint | null;
+  }) => {
     setSaving(true);
     setError(null);
     try {
-      const fileLabel = drawingName.trim() || `${enquiry.partNumber || 'spec'}_description`;
       const { enquiry: updated, extraction } = await runAiExtraction(
         enquiry.id,
-        {
-          drawingName: fileLabel,
-          drawingText,
-          imageBase64: attachedImage?.dataUrl ?? null,
-          imageMimeType: attachedImage?.mimeType ?? null,
-        },
+        payload,
         mode,
         token,
         currentUser
@@ -279,13 +326,435 @@ export const EnquiryDetail: React.FC = () => {
       hydrateFromEnquiry(updated);
       setLastExtraction(extraction);
       flashNotice(
-        `Extracted via ${extraction.source === 'GEMINI_VISION' ? 'Gemini Vision AI' : 'Engineering Spec Parser'} (${extraction.confidence}). Please review any flagged items below.`
+        `Processed via ${SOURCE_LABELS[extraction.source]}: ${extraction.bomItems.length} BOM item(s) (${extraction.confidence}).`
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Spec extraction failed.');
     } finally {
       setSaving(false);
     }
+  };
+
+  const processUploadedFile = async (file: File) => {
+    setError(null);
+    setDrawingName(file.name);
+    const info = classifyCadFile(file.name);
+    const ext = info.extension;
+
+    try {
+      // 1) Open 2D/3D CAD formats parsed directly in-browser (no server size limits)
+      if (ext === 'dxf') {
+        const text = await file.text();
+        const box = parseDxfBoundingBox(text);
+        const hint: CadGeometryHint = {
+          source: box ? 'DXF_PARSER' : 'CAD_BINARY',
+          fileName: file.name,
+          family: info.family,
+          lengthMm: box?.lengthMm ?? null,
+          widthMm: box?.widthMm ?? null,
+          thicknessMm: box?.thicknessMm ?? null,
+          fileSizeBytes: file.size,
+          detailNote: box
+            ? `DXF bounding box measured: ${box.lengthMm}×${box.widthMm}${box.thicknessMm ? `×${box.thicknessMm}` : ''} mm.`
+            : 'DXF file attached, but no readable $EXTMIN/$EXTMAX or entity geometry was found. Paste dimensions below.',
+        };
+        setAttachedImage(null);
+        setCadGeometry(hint);
+        setAttachedFileMeta({
+          name: file.name,
+          family: info.family,
+          sizeBytes: file.size,
+          status: box ? 'parsed' : 'metadata',
+          note: hint.detailNote ?? info.note,
+        });
+        await runExtractionWith({
+          drawingName: file.name,
+          drawingText,
+          imageBase64: null,
+          imageMimeType: null,
+          cadGeometry: hint,
+        });
+        return;
+      }
+
+      if (ext === 'step' || ext === 'stp') {
+        const text = await file.text();
+        const parsed = parseStepContent(text);
+        const hasDims = Boolean(parsed?.lengthMm && parsed?.widthMm);
+        const hint: CadGeometryHint = {
+          source: hasDims ? 'STEP_PARSER' : 'CAD_BINARY',
+          fileName: file.name,
+          family: info.family,
+          lengthMm: parsed?.lengthMm ?? null,
+          widthMm: parsed?.widthMm ?? null,
+          thicknessMm: parsed?.thicknessMm ?? null,
+          unitLabel: parsed?.unitLabel ?? null,
+          partNames: parsed?.productNames ?? [],
+          fileSizeBytes: file.size,
+          detailNote: parsed
+            ? `STEP (${parsed.unitLabel}, ${parsed.pointCount} points${
+                parsed.productNames.length > 0 ? `, parts: ${parsed.productNames.slice(0, 4).join(', ')}` : ''
+              }) parsed successfully.`
+            : 'STEP file attached, but no readable ISO-10303-21 CARTESIAN_POINT entities were found. Enter dimensions manually.',
+        };
+        setAttachedImage(null);
+        setCadGeometry(hint);
+        setAttachedFileMeta({
+          name: file.name,
+          family: info.family,
+          sizeBytes: file.size,
+          status: hasDims ? 'parsed' : 'metadata',
+          note: hint.detailNote ?? info.note,
+        });
+        await runExtractionWith({
+          drawingName: file.name,
+          drawingText,
+          imageBase64: null,
+          imageMimeType: null,
+          cadGeometry: hint,
+        });
+        return;
+      }
+
+      if (ext === 'iges' || ext === 'igs') {
+        const text = await file.text();
+        const parsed = parseIgesContent(text);
+        const hasDims = Boolean(parsed?.lengthMm && parsed?.widthMm);
+        const hint: CadGeometryHint = {
+          source: hasDims ? 'IGES_PARSER' : 'CAD_BINARY',
+          fileName: file.name,
+          family: info.family,
+          lengthMm: parsed?.lengthMm ?? null,
+          widthMm: parsed?.widthMm ?? null,
+          thicknessMm: parsed?.thicknessMm ?? null,
+          unitLabel: parsed?.unitLabel ?? null,
+          fileSizeBytes: file.size,
+          detailNote: parsed
+            ? `IGES (${parsed.unitLabel}, ${parsed.entityCount} geometry entities) bounding box extracted.`
+            : 'IGES file attached, but no line/point bounding entities were detected. Paste dimensions below or export STEP/DXF.',
+        };
+        setAttachedImage(null);
+        setCadGeometry(hint);
+        setAttachedFileMeta({
+          name: file.name,
+          family: info.family,
+          sizeBytes: file.size,
+          status: hasDims ? 'parsed' : 'metadata',
+          note: hint.detailNote ?? info.note,
+        });
+        await runExtractionWith({
+          drawingName: file.name,
+          drawingText,
+          imageBase64: null,
+          imageMimeType: null,
+          cadGeometry: hint,
+        });
+        return;
+      }
+
+      if (ext === 'stl') {
+        const buf = await file.arrayBuffer();
+        const parsed = parseStlBuffer(new Uint8Array(buf));
+        const hint: CadGeometryHint = {
+          source: parsed ? 'STL_PARSER' : 'CAD_BINARY',
+          fileName: file.name,
+          family: `${info.family}${parsed ? ` (${parsed.format})` : ''}`,
+          lengthMm: parsed?.lengthMm ?? null,
+          widthMm: parsed?.widthMm ?? null,
+          thicknessMm: parsed?.thicknessMm ?? null,
+          fileSizeBytes: file.size,
+          detailNote: parsed
+            ? `STL ${parsed.format} mesh (${parsed.triangleCount.toLocaleString()} triangles) bounding box measured: ${parsed.lengthMm}×${parsed.widthMm}${parsed.thicknessMm ? `×${parsed.thicknessMm}` : ''} mm.`
+            : 'STL file attached, but no valid triangle vertices were found.',
+        };
+        setAttachedImage(null);
+        setCadGeometry(hint);
+        setAttachedFileMeta({
+          name: file.name,
+          family: hint.family,
+          sizeBytes: file.size,
+          status: parsed ? 'parsed' : 'metadata',
+          note: hint.detailNote ?? info.note,
+        });
+        await runExtractionWith({
+          drawingName: file.name,
+          drawingText,
+          imageBase64: null,
+          imageMimeType: null,
+          cadGeometry: hint,
+        });
+        return;
+      }
+
+      if (ext === 'obj') {
+        const text = await file.text();
+        const parsed = parseObjContent(text);
+        const hint: CadGeometryHint = {
+          source: parsed ? 'OBJ_PARSER' : 'CAD_BINARY',
+          fileName: file.name,
+          family: info.family,
+          lengthMm: parsed?.lengthMm ?? null,
+          widthMm: parsed?.widthMm ?? null,
+          thicknessMm: parsed?.thicknessMm ?? null,
+          fileSizeBytes: file.size,
+          detailNote: parsed
+            ? `OBJ mesh (${parsed.vertexCount.toLocaleString()} vertices) bounding box measured.`
+            : 'OBJ file attached, but no vertex ("v x y z") records were found.',
+        };
+        setAttachedImage(null);
+        setCadGeometry(hint);
+        setAttachedFileMeta({
+          name: file.name,
+          family: info.family,
+          sizeBytes: file.size,
+          status: parsed ? 'parsed' : 'metadata',
+          note: hint.detailNote ?? info.note,
+        });
+        await runExtractionWith({
+          drawingName: file.name,
+          drawingText,
+          imageBase64: null,
+          imageMimeType: null,
+          cadGeometry: hint,
+        });
+        return;
+      }
+
+      if (ext === 'svg') {
+        const text = await file.text();
+        const parsed = parseSvgDimensions(text);
+        const hint: CadGeometryHint = {
+          source: parsed ? 'SVG_PARSER' : 'CAD_BINARY',
+          fileName: file.name,
+          family: info.family,
+          lengthMm: parsed?.lengthMm ?? null,
+          widthMm: parsed?.widthMm ?? null,
+          thicknessMm: null,
+          unitLabel: parsed?.unitLabel ?? null,
+          fileSizeBytes: file.size,
+          detailNote: parsed
+            ? `SVG bounds (${parsed.unitLabel}) detected: ${parsed.lengthMm}×${parsed.widthMm} mm. Add sheet thickness in BOM or notes.`
+            : 'SVG attached, but no width/height/viewBox found.',
+        };
+        setAttachedImage(null);
+        setCadGeometry(hint);
+        setAttachedFileMeta({
+          name: file.name,
+          family: info.family,
+          sizeBytes: file.size,
+          status: parsed ? 'parsed' : 'metadata',
+          note: hint.detailNote ?? info.note,
+        });
+        await runExtractionWith({
+          drawingName: file.name,
+          drawingText,
+          imageBase64: null,
+          imageMimeType: null,
+          cadGeometry: hint,
+        });
+        return;
+      }
+
+      // 2) AutoCAD DWG binary header + conservative verified ASCII/UTF-16 dimension scanner
+      if (ext === 'dwg') {
+        const fullBuf = new Uint8Array(await file.arrayBuffer());
+        const dwgVer = detectDwgVersion(fullBuf);
+        const embeddedHints = extractVerifiedHintsFromBinary(fullBuf);
+        const note = embeddedHints
+          ? `${dwgVer ? `Detected ${dwgVer}` : 'Binary AutoCAD DWG'} (${formatFileSize(file.size)}) — extracted explicit dimension strings from file metadata. Verify against drawing.`
+          : `${dwgVer ? `Detected ${dwgVer}` : 'Binary AutoCAD DWG'} (${formatFileSize(file.size)}). ${info.note}`;
+        const hint: CadGeometryHint = {
+          source: 'CAD_BINARY',
+          fileName: file.name,
+          family: dwgVer ? `AutoCAD DWG — ${dwgVer}` : info.family,
+          lengthMm: null,
+          widthMm: null,
+          thicknessMm: null,
+          fileSizeBytes: file.size,
+          detailNote: note,
+        };
+        const mergedText = embeddedHints
+          ? [drawingText.trim(), embeddedHints].filter(Boolean).join('\n')
+          : drawingText;
+        if (embeddedHints) setDrawingText(mergedText);
+        setAttachedImage(null);
+        setCadGeometry(hint);
+        setAttachedFileMeta({
+          name: file.name,
+          family: hint.family,
+          sizeBytes: file.size,
+          status: embeddedHints ? 'parsed' : 'metadata',
+          note,
+        });
+        await runExtractionWith({
+          drawingName: file.name,
+          drawingText: mergedText,
+          imageBase64: null,
+          imageMimeType: null,
+          cadGeometry: hint,
+        });
+        return;
+      }
+
+      // 3) Plain text / CSV / MD / JSON specs
+      if (
+        file.type.startsWith('text/') ||
+        ['csv', 'txt', 'md', 'json'].includes(ext)
+      ) {
+        const textContent = (await file.text()).slice(0, 60000);
+        setDrawingText(textContent);
+        setAttachedImage(null);
+        setCadGeometry(null);
+        setAttachedFileMeta({
+          name: file.name,
+          family: info.family,
+          sizeBytes: file.size,
+          status: 'parsed',
+          note: info.note,
+        });
+        await runExtractionWith({
+          drawingName: file.name,
+          drawingText: textContent,
+          imageBase64: null,
+          imageMimeType: null,
+          cadGeometry: null,
+        });
+        return;
+      }
+
+      // 4) Images & PDF — auto-extract text from PDF streams AND auto-run Vision AI extraction immediately
+      if (
+        (file.type.startsWith('image/') && !file.type.includes('tiff')) ||
+        file.type === 'application/pdf' ||
+        info.supportsVision
+      ) {
+        setCadGeometry(null);
+        let pdfExtractedText = '';
+        if (ext === 'pdf' || file.type === 'application/pdf') {
+          const pdfBytes = new Uint8Array(await file.arrayBuffer());
+          pdfExtractedText = extractTextFromPdfBuffer(pdfBytes);
+        }
+        const mergedText = pdfExtractedText
+          ? [drawingText.trim(), pdfExtractedText].filter(Boolean).join('\n')
+          : drawingText;
+        if (pdfExtractedText) setDrawingText(mergedText);
+
+        if (file.size > 8 * 1024 * 1024) {
+          setAttachedImage(null);
+          const bigNote = pdfExtractedText
+            ? `${info.family} (${formatFileSize(file.size)}) — extracted embedded text dimensions offline (file exceeds 8 MB inline Vision limit).`
+            : `${info.family} (${formatFileSize(file.size)}) attached. File exceeds 8 MB inline Vision limit — compress it or paste title-block dimensions below.`;
+          setAttachedFileMeta({
+            name: file.name,
+            family: info.family,
+            sizeBytes: file.size,
+            status: pdfExtractedText ? 'parsed' : 'metadata',
+            note: bigNote,
+          });
+          await runExtractionWith({
+            drawingName: file.name,
+            drawingText: mergedText,
+            imageBase64: null,
+            imageMimeType: null,
+            cadGeometry: null,
+          });
+          return;
+        }
+        const mimeType =
+          file.type ||
+          (ext === 'pdf'
+            ? 'application/pdf'
+            : ext === 'png'
+              ? 'image/png'
+              : ext === 'webp'
+                ? 'image/webp'
+                : ext === 'bmp'
+                  ? 'image/bmp'
+                  : 'image/jpeg');
+        const dataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () =>
+            typeof reader.result === 'string'
+              ? resolve(reader.result)
+              : reject(new Error('Could not read file data.'));
+          reader.onerror = () => reject(new Error('File read error.'));
+          reader.readAsDataURL(file);
+        });
+        setAttachedImage({ dataUrl, mimeType });
+        setAttachedFileMeta({
+          name: file.name,
+          family: info.family,
+          sizeBytes: file.size,
+          status: pdfExtractedText ? 'parsed' : 'vision',
+          note: pdfExtractedText
+            ? `Extracted embedded PDF text & running automatic spec detection.`
+            : info.note,
+        });
+        await runExtractionWith({
+          drawingName: file.name,
+          drawingText: mergedText,
+          imageBase64: dataUrl,
+          imageMimeType: mimeType,
+          cadGeometry: null,
+        });
+        return;
+      }
+
+      // 5) Accept ALL other proprietary CAD, Office, Archive & unknown formats cleanly + scan verified hints
+      const rawBuf = file.size <= 5 * 1024 * 1024 ? new Uint8Array(await file.arrayBuffer()) : null;
+      const embeddedHints = rawBuf ? extractVerifiedHintsFromBinary(rawBuf) : '';
+      const mergedText = embeddedHints
+        ? [drawingText.trim(), embeddedHints].filter(Boolean).join('\n')
+        : drawingText;
+      if (embeddedHints) setDrawingText(mergedText);
+      const hint: CadGeometryHint = {
+        source: 'CAD_BINARY',
+        fileName: file.name,
+        family: info.family,
+        lengthMm: null,
+        widthMm: null,
+        thicknessMm: null,
+        fileSizeBytes: file.size,
+        detailNote: embeddedHints
+          ? `${info.family} (${formatFileSize(file.size)}) — detected explicit dimension metadata in file. Verify against CAD.`
+          : `${info.family} (${formatFileSize(file.size)}) attached. ${info.note}`,
+      };
+      setAttachedImage(null);
+      setCadGeometry(hint);
+      setAttachedFileMeta({
+        name: file.name,
+        family: info.family,
+        sizeBytes: file.size,
+        status: embeddedHints ? 'parsed' : 'metadata',
+        note: hint.detailNote ?? info.note,
+      });
+      await runExtractionWith({
+        drawingName: file.name,
+        drawingText: mergedText,
+        imageBase64: null,
+        imageMimeType: null,
+        cadGeometry: hint,
+      });
+    } catch (err) {
+      setError(`Could not read ${file.name}: ${err instanceof Error ? err.message : 'file read error'}`);
+    }
+  };
+
+  const handleFileAttach = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file) void processUploadedFile(file);
+    e.target.value = '';
+  };
+
+  const handleAiExtract = async () => {
+    const fileLabel = drawingName.trim() || `${enquiry.partNumber || 'spec'}_description`;
+    await runExtractionWith({
+      drawingName: fileLabel,
+      drawingText,
+      imageBase64: attachedImage?.dataUrl ?? null,
+      imageMimeType: attachedImage?.mimeType ?? null,
+      cadGeometry,
+    });
   };
 
   const handleSaveBom = async () => {
@@ -482,6 +951,57 @@ export const EnquiryDetail: React.FC = () => {
       parsedDims = null;
     }
   }
+
+  const materialReq = buildMaterialRequirements(
+    bomItems,
+    Number(metaForm.quantity) || enquiry.quantity,
+    materialsMaster
+  );
+
+  const exportBomCsv = () => {
+    const orderQty = Math.max(1, Number(metaForm.quantity) || enquiry.quantity);
+    const header = [
+      'Item Code',
+      'Description',
+      'Material',
+      'L (mm)',
+      'W/OD (mm)',
+      'T/ID (mm)',
+      'Qty / Unit',
+      `Total Pcs (x${orderQty})`,
+      'Net Wt / Unit (kg)',
+      'Scrap %',
+      'Gross Material Required (kg)',
+    ];
+    const lines = bomItems.map((b) => {
+      const totalPcs = (Number(b.qtyPerUnit) || 1) * orderQty;
+      const grossKg =
+        Math.round(
+          (Number(b.unitWeightKg) || 0) * (1 + (Number(b.scrapPct) || 0) / 100) * totalPcs * 1000
+        ) / 1000;
+      return [
+        csvCell(b.itemCode),
+        csvCell(b.description),
+        csvCell(b.material),
+        csvCell(b.lengthMm),
+        csvCell(b.widthMm),
+        csvCell(b.thicknessMm),
+        csvCell(b.qtyPerUnit),
+        csvCell(totalPcs),
+        csvCell(b.unitWeightKg),
+        csvCell(b.scrapPct),
+        csvCell(grossKg),
+      ].join(',');
+    });
+    const csv = [header.map(csvCell).join(','), ...lines].join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${enquiry.enquiryNo}_BOM_Qty${orderQty}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
 
   const quoteValidation = validateQuotationData({
     partNumber: enquiry.partNumber,
@@ -714,28 +1234,70 @@ export const EnquiryDetail: React.FC = () => {
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-sm">
-          <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 space-y-2">
+          <div
+            onDragOver={(e) => {
+              if (!canEditBom) return;
+              e.preventDefault();
+              setIsDraggingFile(true);
+            }}
+            onDragLeave={() => setIsDraggingFile(false)}
+            onDrop={(e) => {
+              if (!canEditBom) return;
+              e.preventDefault();
+              setIsDraggingFile(false);
+              const file = e.dataTransfer.files?.[0];
+              if (file) void processUploadedFile(file);
+            }}
+            className={`rounded-lg border p-3.5 space-y-2 transition-colors ${
+              isDraggingFile
+                ? 'border-nexora-blue bg-blue-50/70'
+                : 'border-slate-200 bg-slate-50/70'
+            }`}
+          >
             <label className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-              CAD / PDF Drawing File
+              CAD / Drawing / Any Engineering File
             </label>
             <input
               disabled={!canEditBom}
               value={drawingName}
               onChange={(e) => setDrawingName(e.target.value)}
-              placeholder="e.g. Bracket_RevB.step"
+              placeholder="e.g. Assembly.dwg / Bracket.step / Plate.dxf"
               className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm disabled:bg-slate-100 disabled:text-slate-500"
             />
             {canEditBom && (
-              <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-semibold text-nexora-blue hover:underline">
-                <Upload className="h-3.5 w-3.5" />
-                Attach drawing / image / PDF
-                <input
-                  type="file"
-                  accept=".pdf,.dxf,.step,.stp,.iges,.png,.jpg,.jpeg,.webp,.txt,.csv"
-                  className="hidden"
-                  onChange={handleFileAttach}
-                />
-              </label>
+              <div className="space-y-1">
+                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-dashed border-nexora-blue/60 bg-white px-2.5 py-1.5 text-xs font-semibold text-nexora-blue hover:bg-blue-50">
+                  <Upload className="h-3.5 w-3.5" />
+                  Upload or Drop Any File
+                  <input
+                    type="file"
+                    className="hidden"
+                    onChange={handleFileAttach}
+                  />
+                </label>
+                <p className="text-[10px] leading-snug text-slate-500">
+                  Accepts <strong>all formats</strong>: DWG, DXF, STEP/STP, IGES/IGS, STL (ASCII &amp; Binary), OBJ, SVG, SLDPRT/SLDASM, IPT/IAM, CATPart, X_T, SAT, 3MF, F3D, PDF, PNG/JPG, XLSX/CSV, TXT, ZIP &amp; more.
+                </p>
+              </div>
+            )}
+            {attachedFileMeta && (
+              <div
+                className={`rounded-lg border px-2.5 py-2 text-[11px] space-y-0.5 ${
+                  attachedFileMeta.status === 'parsed'
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                    : attachedFileMeta.status === 'vision'
+                      ? 'border-violet-200 bg-violet-50 text-violet-800'
+                      : 'border-amber-200 bg-amber-50 text-amber-800'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2 font-semibold">
+                  <span className="truncate">{attachedFileMeta.family}</span>
+                  <span className="shrink-0 font-mono opacity-80">
+                    {formatFileSize(attachedFileMeta.sizeBytes)}
+                  </span>
+                </div>
+                <p className="leading-snug opacity-90">{attachedFileMeta.note}</p>
+              </div>
             )}
             {attachedImage && attachedImage.mimeType.startsWith('image/') && (
               <img
@@ -750,13 +1312,45 @@ export const EnquiryDetail: React.FC = () => {
               Drawing Title-Block / Description Text (for zero-error extraction)
             </label>
             <textarea
-              rows={2}
+              rows={3}
               disabled={!canEditBom}
               value={drawingText}
               onChange={(e) => setDrawingText(e.target.value)}
-              placeholder='Example: "320 x 185 x 5 mm, SS 304, tolerance ±0.1 mm, Qty 250 pcs, laser cutting & bending"'
+              placeholder={'Paste 1 component per line to auto-build multi-item BOM:\nBase Plate: 320 x 185 x 5 mm, AL6061-T6, 1 per unit\nSide Gusset: 140 x 60 x 3 mm, SS 304, 2 per unit\nSpacer Bush: OD 50 ID 30 L 40 mm, EN8, 4 per unit'}
               className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs disabled:bg-slate-100 disabled:text-slate-500"
             />
+            {canEditBom &&
+              drawingText.trim().length > 0 &&
+              (() => {
+                const live = extractSpecsFromText({
+                  title: metaForm.title || enquiry.title,
+                  drawingName,
+                  description: metaForm.notes || enquiry.notes,
+                  drawingText,
+                  enquiryQuantity: Number(metaForm.quantity) || enquiry.quantity,
+                  materialsMaster,
+                  cadGeometry,
+                });
+                if (live.bomItems.length === 0) return null;
+                return (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-blue-200 bg-blue-50/80 px-3 py-2 text-[11px] text-nexora-navy">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <Sparkles className="h-3.5 w-3.5 shrink-0 text-nexora-blue" />
+                      <span className="truncate font-semibold">
+                        Live auto-detect: {live.bomItems.length} BOM item(s) — {live.summary}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={handleAiExtract}
+                      className="shrink-0 rounded-md bg-nexora-blue px-2.5 py-1 text-[11px] font-bold text-white hover:bg-nexora-blueHover disabled:opacity-60"
+                    >
+                      Apply to BOM
+                    </button>
+                  </div>
+                );
+              })()}
             <input
               disabled={!canEditBom}
               value={drawingNotes}
@@ -1013,6 +1607,102 @@ export const EnquiryDetail: React.FC = () => {
             </tbody>
           </table>
         </div>
+
+        {/* Quantity-Scaled Raw Material Procurement Rollup */}
+        {bomItems.length > 0 && (
+          <div className="rounded-xl border border-blue-200 bg-blue-50/45 p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h4 className="text-xs font-extrabold uppercase tracking-wider text-nexora-navy">
+                  Required Material Rollup (Order Qty: {Number(metaForm.quantity) || enquiry.quantity} units)
+                </h4>
+                <p className="text-[11px] text-slate-600">
+                  Includes net weight + scrap % allowance grouped by material grade.
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2 no-print">
+                <button
+                  type="button"
+                  onClick={exportBomCsv}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Export BOM CSV
+                </button>
+                {canViewEditCosting && materialReq.materialCostPerUnit !== null && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCostForm((prev) => ({
+                        ...prev,
+                        materialCost: materialReq.materialCostPerUnit!,
+                      }));
+                      flashNotice(
+                        `Synced Step 7 Material Cost to ₹${materialReq.materialCostPerUnit}/unit (Total ₹${materialReq.totalMaterialCost?.toLocaleString('en-IN')}).`
+                      );
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-nexora-violet px-3 py-1.5 text-[11px] font-bold text-white hover:bg-nexora-violetSoft"
+                  >
+                    <Calculator className="h-3.5 w-3.5" />
+                    Sync ₹{materialReq.materialCostPerUnit}/u to Step 7
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="overflow-x-auto rounded-lg border border-blue-200/80 bg-white">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-50 uppercase tracking-wider text-slate-500 border-b border-slate-200">
+                  <tr>
+                    <th className="px-3 py-2">Material</th>
+                    <th className="px-3 py-2">Total Pcs</th>
+                    <th className="px-3 py-2">Net Wt (kg)</th>
+                    <th className="px-3 py-2">Scrap (kg)</th>
+                    <th className="px-3 py-2 text-nexora-navy font-bold">Gross Order Wt (kg)</th>
+                    {canViewEditCosting && (
+                      <>
+                        <th className="px-3 py-2">Rate (₹/kg)</th>
+                        <th className="px-3 py-2 text-right">Total Material Cost</th>
+                      </>
+                    )}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {materialReq.rows.map((row) => (
+                    <tr key={`${row.materialCode ?? row.material}`}>
+                      <td className="px-3 py-2 font-semibold text-slate-900">
+                        {row.material}
+                        {row.materialCode && (
+                          <span className="ml-1.5 font-mono text-[10px] text-slate-400">
+                            {row.materialCode}
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-3 py-2 font-mono">{row.totalPieces}</td>
+                      <td className="px-3 py-2 font-mono text-slate-600">{row.netWeightKg}</td>
+                      <td className="px-3 py-2 font-mono text-amber-700">{row.scrapWeightKg}</td>
+                      <td className="px-3 py-2 font-mono font-extrabold text-nexora-blue">
+                        {row.grossWeightKg} kg
+                      </td>
+                      {canViewEditCosting && (
+                        <>
+                          <td className="px-3 py-2 font-mono">
+                            {row.ratePerKg !== null ? `₹${row.ratePerKg}` : 'Missing rate'}
+                          </td>
+                          <td className="px-3 py-2 text-right font-mono font-bold text-emerald-700">
+                            {row.totalCost !== null
+                              ? `₹${row.totalCost.toLocaleString('en-IN')}`
+                              : '—'}
+                          </td>
+                        </>
+                      )}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
 
         <PermissionGate
           permission="bom:edit"

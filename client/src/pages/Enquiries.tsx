@@ -1,12 +1,13 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Plus, Search, X } from 'lucide-react';
+import { Plus, Search, Sparkles, X } from 'lucide-react';
 import { MaskedValue } from '../components/MaskedValue';
 import { PermissionGate } from '../components/PermissionGate';
 import { StatusBadge } from '../components/StatusBadge';
 import { useAuth } from '../context/AuthContext';
-import { createEnquiry, fetchCustomers, fetchEnquiries } from '../services/api';
-import type { Customer, Enquiry, EnquiryStatus } from '../types';
+import { extractSpecsFromText } from '../lib/specExtractor';
+import { createEnquiry, fetchCustomers, fetchEnquiries, fetchMaterials } from '../services/api';
+import type { Customer, Enquiry, EnquiryStatus, Material } from '../types';
 
 const FILTER_TABS: Array<'ALL' | EnquiryStatus> = [
   'ALL',
@@ -27,6 +28,7 @@ export const Enquiries: React.FC = () => {
   const { currentUser, token, mode, can } = useAuth();
   const [enquiries, setEnquiries] = useState<Enquiry[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
+  const [materialsMaster, setMaterialsMaster] = useState<Material[]>([]);
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'ALL' | EnquiryStatus>('ALL');
   const [showModal, setShowModal] = useState(false);
@@ -68,9 +70,24 @@ export const Enquiries: React.FC = () => {
         }
       })
       .catch(() => {});
+    fetchMaterials(mode, token, currentUser.workspaceId)
+      .then(setMaterialsMaster)
+      .catch(() => {});
   };
 
   useEffect(load, [currentUser?.id, currentUser?.workspaceId, currentUser?.role, token, mode]);
+
+  const liveAutoSpec = useMemo(() => {
+    if (!showModal) return null;
+    if (!form.title.trim() && !form.notes.trim()) return null;
+    const spec = extractSpecsFromText({
+      title: form.title,
+      description: form.notes,
+      enquiryQuantity: Number(form.quantity) || 1,
+      materialsMaster,
+    });
+    return spec.bomItems.length > 0 ? spec : null;
+  }, [showModal, form.title, form.notes, form.quantity, materialsMaster]);
 
   if (!currentUser) return null;
 
@@ -438,13 +455,25 @@ export const Enquiries: React.FC = () => {
                   />
                 </div>
                 <div className="sm:col-span-2">
-                  <label className="text-xs font-semibold text-slate-600">Technical Notes</label>
+                  <label className="text-xs font-semibold text-slate-600">
+                    Technical Notes &amp; Dimensions (auto-detected on save)
+                  </label>
                   <textarea
-                    rows={2}
+                    rows={3}
                     value={form.notes}
                     onChange={(e) => setForm({ ...form, notes: e.target.value })}
+                    placeholder={'Optional — type dimensions to auto-build BOM:\nBase Plate: 320 x 185 x 5 mm, SS 304, 1 per unit\nSide Gusset: 140 x 60 x 3 mm, SS 304, 2 per unit'}
                     className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
                   />
+                  {liveAutoSpec && (
+                    <div className="mt-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900 space-y-1">
+                      <div className="flex items-center gap-1.5 font-bold">
+                        <Sparkles className="h-3.5 w-3.5 text-emerald-600" />
+                        Auto-detected {liveAutoSpec.bomItems.length} BOM item(s) — will populate automatically!
+                      </div>
+                      <p className="text-[11px] opacity-90">{liveAutoSpec.summary}</p>
+                    </div>
+                  )}
                 </div>
               </div>
 
