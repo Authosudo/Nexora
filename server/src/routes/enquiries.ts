@@ -13,6 +13,8 @@ const cadGeometrySchema = z
   .object({
     source: z.enum([
       'GEMINI_VISION',
+      'LOCAL_OCR',
+      'PDF_PARSER',
       'TEXT_PARSER',
       'DXF_PARSER',
       'STEP_PARSER',

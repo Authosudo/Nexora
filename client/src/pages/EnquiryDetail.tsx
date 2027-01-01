@@ -22,12 +22,12 @@ import { MaskedValue } from '../components/MaskedValue';
 import { PermissionGate } from '../components/PermissionGate';
 import { StatusBadge } from '../components/StatusBadge';
 import { useAuth } from '../context/AuthContext';
+import { extractPdfContentAsync, runBrowserOcr } from '../lib/drawingReader';
 import {
   buildMaterialRequirements,
   classifyCadFile,
   detectDwgVersion,
   extractSpecsFromText,
-  extractTextFromPdfBuffer,
   extractVerifiedHintsFromBinary,
   parseDxfBoundingBox,
   parseIgesContent,
@@ -49,6 +49,8 @@ function formatFileSize(bytes: number): string {
 
 const SOURCE_LABELS: Record<ExtractionSource, string> = {
   GEMINI_VISION: 'Gemini Vision AI',
+  LOCAL_OCR: 'In-Browser Drawing OCR (Tesseract)',
+  PDF_PARSER: 'PDF Stream Text Parser',
   DXF_PARSER: 'AutoCAD DXF Geometry Parser',
   STEP_PARSER: 'STEP 3D CAD Parser',
   IGES_PARSER: 'IGES 3D CAD Parser',
@@ -125,6 +127,7 @@ export const EnquiryDetail: React.FC = () => {
   } | null>(null);
   const [cadGeometry, setCadGeometry] = useState<CadGeometryHint | null>(null);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
+  const [ocrStatus, setOcrStatus] = useState<string | null>(null);
   const [lastExtraction, setLastExtraction] = useState<ExtractedSpecResult | null>(null);
 
   // Step 7 Costing & Process Costs state
@@ -190,6 +193,7 @@ export const EnquiryDetail: React.FC = () => {
     setAttachedFileMeta(null);
     setCadGeometry(null);
     setIsDraggingFile(false);
+    setOcrStatus(null);
     setLastExtraction(null);
     setPreviewQuote(null);
     setNotice(null);
@@ -622,47 +626,20 @@ export const EnquiryDetail: React.FC = () => {
         return;
       }
 
-      // 4) Images & PDF — auto-extract text from PDF streams AND auto-run Vision AI extraction immediately
+      // 4) Images & PDF — FlateDecode PDF decompression + embedded JPEG OCR + in-browser Tesseract OCR
       if (
         (file.type.startsWith('image/') && !file.type.includes('tiff')) ||
         file.type === 'application/pdf' ||
         info.supportsVision
       ) {
         setCadGeometry(null);
-        let pdfExtractedText = '';
-        if (ext === 'pdf' || file.type === 'application/pdf') {
-          const pdfBytes = new Uint8Array(await file.arrayBuffer());
-          pdfExtractedText = extractTextFromPdfBuffer(pdfBytes);
-        }
-        const mergedText = pdfExtractedText
-          ? [drawingText.trim(), pdfExtractedText].filter(Boolean).join('\n')
-          : drawingText;
-        if (pdfExtractedText) setDrawingText(mergedText);
-
-        if (file.size > 8 * 1024 * 1024) {
-          setAttachedImage(null);
-          const bigNote = pdfExtractedText
-            ? `${info.family} (${formatFileSize(file.size)}) — extracted embedded text dimensions offline (file exceeds 8 MB inline Vision limit).`
-            : `${info.family} (${formatFileSize(file.size)}) attached. File exceeds 8 MB inline Vision limit — compress it or paste title-block dimensions below.`;
-          setAttachedFileMeta({
-            name: file.name,
-            family: info.family,
-            sizeBytes: file.size,
-            status: pdfExtractedText ? 'parsed' : 'metadata',
-            note: bigNote,
-          });
-          await runExtractionWith({
-            drawingName: file.name,
-            drawingText: mergedText,
-            imageBase64: null,
-            imageMimeType: null,
-            cadGeometry: null,
-          });
-          return;
-        }
-        const mimeType =
+        const isPdf = ext === 'pdf' || file.type === 'application/pdf';
+        let extractedText = '';
+        let detectedSource: ExtractionSource = isPdf ? 'PDF_PARSER' : 'LOCAL_OCR';
+        let dataUrl: string | null = null;
+        let mimeType =
           file.type ||
-          (ext === 'pdf'
+          (isPdf
             ? 'application/pdf'
             : ext === 'png'
               ? 'image/png'
@@ -671,31 +648,93 @@ export const EnquiryDetail: React.FC = () => {
                 : ext === 'bmp'
                   ? 'image/bmp'
                   : 'image/jpeg');
-        const dataUrl = await new Promise<string>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () =>
-            typeof reader.result === 'string'
-              ? resolve(reader.result)
-              : reject(new Error('Could not read file data.'));
-          reader.onerror = () => reject(new Error('File read error.'));
-          reader.readAsDataURL(file);
-        });
-        setAttachedImage({ dataUrl, mimeType });
+
+        if (file.size <= 8 * 1024 * 1024) {
+          dataUrl = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () =>
+              typeof reader.result === 'string'
+                ? resolve(reader.result)
+                : reject(new Error('Could not read file data.'));
+            reader.onerror = () => reject(new Error('File read error.'));
+            reader.readAsDataURL(file);
+          });
+          setAttachedImage({ dataUrl, mimeType });
+        } else {
+          setAttachedImage(null);
+        }
+
+        if (isPdf) {
+          setOcrStatus('Decompressing PDF streams & scanning drawing text...');
+          try {
+            const pdfBytes = new Uint8Array(await file.arrayBuffer());
+            const pdfResult = await extractPdfContentAsync(pdfBytes);
+            extractedText = pdfResult.text;
+
+            // If PDF is a scanned raster drawing (no text streams), run OCR on embedded page image
+            if (!extractedText.trim() && pdfResult.embeddedImages.length > 0) {
+              detectedSource = 'LOCAL_OCR';
+              setOcrStatus('Scanned PDF detected — running in-browser OCR (0%)...');
+              extractedText = await runBrowserOcr(pdfResult.embeddedImages[0], (pct, status) => {
+                setOcrStatus(`Scanned PDF OCR (${pct}%): ${status}`);
+              });
+            }
+          } catch (pdfErr) {
+            console.warn('PDF/OCR read warning:', pdfErr);
+          } finally {
+            setOcrStatus(null);
+          }
+        } else {
+          // Image upload (PNG / JPG / WEBP / BMP): run real in-browser OCR when in Local Mode
+          // (or even in API mode if server lacks GEMINI_API_KEY, having OCR text ensures extraction works!)
+          setOcrStatus('Reading drawing image with OCR (0%)...');
+          try {
+            extractedText = await runBrowserOcr(file, (pct, status) => {
+              setOcrStatus(`Drawing OCR (${pct}%): ${status}`);
+            });
+            detectedSource = 'LOCAL_OCR';
+          } catch (ocrErr) {
+            console.warn('Browser OCR failed:', ocrErr);
+          } finally {
+            setOcrStatus(null);
+          }
+        }
+
+        const mergedText = extractedText
+          ? [drawingText.trim(), extractedText].filter(Boolean).join('\n')
+          : drawingText;
+        if (extractedText) setDrawingText(mergedText);
+
+        const hint: CadGeometryHint | null = extractedText
+          ? {
+              source: detectedSource,
+              fileName: file.name,
+              family: info.family,
+              lengthMm: null,
+              widthMm: null,
+              thicknessMm: null,
+              fileSizeBytes: file.size,
+              detailNote: null,
+            }
+          : null;
+        setCadGeometry(hint);
         setAttachedFileMeta({
           name: file.name,
           family: info.family,
           sizeBytes: file.size,
-          status: pdfExtractedText ? 'parsed' : 'vision',
-          note: pdfExtractedText
-            ? `Extracted embedded PDF text & running automatic spec detection.`
-            : info.note,
+          status: extractedText ? 'parsed' : 'vision',
+          note: extractedText
+            ? `Read ${extractedText.length} characters via ${SOURCE_LABELS[detectedSource]}. Verify extracted dimensions below.`
+            : isPdf
+              ? `No embedded text or raster JPEG found in PDF. Add GEMINI_API_KEY on server or paste title-block notes below.`
+              : `No readable text detected by OCR in image. Ensure text is clear or paste dimensions below.`,
         });
         await runExtractionWith({
           drawingName: file.name,
           drawingText: mergedText,
           imageBase64: dataUrl,
-          imageMimeType: mimeType,
-          cadGeometry: null,
+          imageMimeType: dataUrl ? mimeType : null,
+          cadGeometry: hint,
         });
         return;
       }
@@ -1278,6 +1317,12 @@ export const EnquiryDetail: React.FC = () => {
                 <p className="text-[10px] leading-snug text-slate-500">
                   Accepts <strong>all formats</strong>: DWG, DXF, STEP/STP, IGES/IGS, STL (ASCII &amp; Binary), OBJ, SVG, SLDPRT/SLDASM, IPT/IAM, CATPart, X_T, SAT, 3MF, F3D, PDF, PNG/JPG, XLSX/CSV, TXT, ZIP &amp; more.
                 </p>
+              </div>
+            )}
+            {ocrStatus && (
+              <div className="flex items-center gap-2 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-2 text-[11px] font-semibold text-nexora-blue">
+                <Sparkles className="h-3.5 w-3.5 shrink-0 animate-pulse" />
+                <span className="truncate">{ocrStatus}</span>
               </div>
             )}
             {attachedFileMeta && (

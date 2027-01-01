@@ -34,6 +34,8 @@ export interface MaterialRequirementRow {
 
 export type ExtractionSource =
   | 'GEMINI_VISION'
+  | 'LOCAL_OCR'
+  | 'PDF_PARSER'
   | 'TEXT_PARSER'
   | 'DXF_PARSER'
   | 'STEP_PARSER'
@@ -104,23 +106,23 @@ export interface ExtractedSpecResult {
 }
 
 const KNOWN_DENSITIES: Array<{ pattern: RegExp; name: string; density: number; defaultScrap: number }> = [
-  { pattern: /\bss\s*[-]?\s*316l?\b|\bstainless\s*316/i, name: 'SS 316', density: 8.0, defaultScrap: 8 },
-  { pattern: /\bss\s*[-]?\s*304l?\b|\bstainless\s*304|\bstainless\s*steel/i, name: 'SS 304', density: 8.0, defaultScrap: 8 },
-  { pattern: /\bal\s*[-]?\s*6061|\baluminium\s*6061|\baluminum\s*6061/i, name: 'Aluminium 6061-T6', density: 2.7, defaultScrap: 12 },
-  { pattern: /\bal\s*[-]?\s*7075|\baluminium\s*7075|\baluminum\s*7075/i, name: 'Aluminium 7075-T6', density: 2.81, defaultScrap: 12 },
-  { pattern: /\baluminium|\baluminum/i, name: 'Aluminium', density: 2.7, defaultScrap: 12 },
+  { pattern: /\b(?:s\.?\s*s\.?|aisi|sus)\s*[-]?\s*316l?\b|\bstainless\s*(?:steel\s*)?316/i, name: 'SS 316', density: 8.0, defaultScrap: 8 },
+  { pattern: /\b(?:s\.?\s*s\.?|aisi|sus)\s*[-]?\s*304l?\b|\bstainless\s*(?:steel\s*)?304|\bstainless\s*steel/i, name: 'SS 304', density: 8.0, defaultScrap: 8 },
+  { pattern: /\b(?:al\.?|alum(?:inium|inum)?)\s*[-]?\s*6061|\b6061\s*[-]?\s*t6\b/i, name: 'Aluminium 6061-T6', density: 2.7, defaultScrap: 12 },
+  { pattern: /\b(?:al\.?|alum(?:inium|inum)?)\s*[-]?\s*7075|\b7075\s*[-]?\s*t6\b/i, name: 'Aluminium 7075-T6', density: 2.81, defaultScrap: 12 },
+  { pattern: /\baluminium|\baluminum|\bal\s+sheet|\bal\s+plate/i, name: 'Aluminium', density: 2.7, defaultScrap: 12 },
   { pattern: /\ben\s*[-]?\s*8\b/i, name: 'EN8 Alloy Steel', density: 7.85, defaultScrap: 10 },
   { pattern: /\ben\s*[-]?\s*24\b/i, name: 'EN24 Alloy Steel', density: 7.85, defaultScrap: 10 },
   {
     pattern:
-      /\bis\s*2062|\bmild\s*steel|\bcarbon\s*steel|\be250|\bms\s+(?:plate|sheet|bar|rod|pipe|flat|bracket|steel|angle|channel)\b/i,
+      /\bis\s*2062|\bmild\s*steel|\bcarbon\s*steel|\be250|\bastm\s*a36|\bm\.?\s*s\.?\s*(?:plate|sheet|bar|rod|pipe|flat|bracket|steel|angle|channel)\b|\bms\s*[-:]?\s*(?:hr|cr)\b/i,
     name: 'IS 2062 Mild Steel',
     density: 7.85,
     defaultScrap: 6,
   },
   { pattern: /\bbrass|\bcuzn/i, name: 'Brass', density: 8.47, defaultScrap: 9 },
   { pattern: /\bcopper|\bcu\b/i, name: 'Copper', density: 8.96, defaultScrap: 8 },
-  { pattern: /\bcast\s*iron|\bci\b/i, name: 'Cast Iron', density: 7.2, defaultScrap: 10 },
+  { pattern: /\bcast\s*iron|\bci\b|\bfg\s*260/i, name: 'Cast Iron', density: 7.2, defaultScrap: 10 },
   { pattern: /\btitanium|\bti-6al-4v/i, name: 'Titanium', density: 4.43, defaultScrap: 15 },
 ];
 
@@ -1024,21 +1026,30 @@ function parseDimensionsFromSegment(segment: string): ParsedDimensionBlock {
   let outerDiameterMm: number | null = null;
   let innerDiameterMm: number | null = null;
 
-  const odMatch = segment.match(/\bOD\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|inches|inch|in)?/i);
-  const idMatch = segment.match(/\bID\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|inches|inch|in)?/i);
-  const diaMatch = segment.match(/(?:Ø|⌀|\bdia(?:meter)?\b)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|inches|inch|in)?/i);
-  const lLabel = segment.match(/\b(?:L|len(?:gth)?)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|inches|inch|in)?/i);
-  const wLabel = segment.match(/\b(?:W|width)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|inches|inch|in)?/i);
-  const tLabel = segment.match(
-    /\b(?:T|H|thick(?:ness)?|height)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|inches|inch|in)?/i
+  const norm = segment
+    .replace(/\bO\.\s*D\.?/gi, 'OD')
+    .replace(/\bI\.\s*D\.?/gi, 'ID')
+    .replace(/\bDIA\.?/gi, 'DIA');
+
+  const odMatch = norm.match(/\bOD\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|inches|inch|in)?/i);
+  const idMatch = norm.match(/\bID\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|inches|inch|in)?/i);
+  const diaMatch = norm.match(/(?:Ø|⌀|\bdia(?:meter)?\b)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|inches|inch|in)?/i);
+  const lLabel = norm.match(/\b(?:L|len(?:gth)?)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|inches|inch|in)?/i);
+  const wLabel = norm.match(/\b(?:W|width|breadth)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|inches|inch|in)?/i);
+  const tLabel = norm.match(
+    /\b(?:T|H|thk|thick(?:ness)?|height|depth)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|inches|inch|in)?/i
   );
 
-  const triple = segment.match(
+  const triple = norm.match(
     /(\d+(?:\.\d+)?)\s*(mm|cm|m|inches|inch|in)?\s*[x×*]\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|inches|inch|in)?\s*[x×*]\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|inches|inch|in)?/i
   );
 
-  const cylPair = segment.match(
+  const cylPair = norm.match(
     /(?:Ø|⌀|\bdia(?:meter)?\b|\bOD\b)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|inches|inch|in)?\s*[x×*]\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|inches|inch|in)?/i
+  );
+
+  const rectPair = norm.match(
+    /(\d+(?:\.\d+)?)\s*(mm|cm|m|inches|inch|in)?\s*[x×*]\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|inches|inch|in)?/i
   );
 
   if (odMatch && idMatch && lLabel) {
@@ -1065,10 +1076,16 @@ function parseDimensionsFromSegment(segment: string): ParsedDimensionBlock {
     lengthMm = toMm(Number(lLabel[1]), lLabel[2]);
     widthMm = toMm(Number(wLabel[1]), wLabel[2]);
     thicknessMm = toMm(Number(tLabel[1]), tLabel[2]);
+  } else if (rectPair && tLabel) {
+    shape = 'RECTANGULAR';
+    const sharedUnit = rectPair[4] || rectPair[2] || tLabel[2] || 'mm';
+    lengthMm = toMm(Number(rectPair[1]), rectPair[2] || sharedUnit);
+    widthMm = toMm(Number(rectPair[3]), rectPair[4] || sharedUnit);
+    thicknessMm = toMm(Number(tLabel[1]), tLabel[2] || sharedUnit);
   }
 
   let toleranceMm: number | null = null;
-  const tolMatch = segment.match(/(?:±|\+\/-|\btol(?:erance)?\s*[:=]?)\s*(\d+(?:\.\d+)?)\s*(mm)?/i);
+  const tolMatch = norm.match(/(?:±|\+\/-|\btol(?:erance)?\s*[:=]?)\s*(\d+(?:\.\d+)?)\s*(mm)?/i);
   if (tolMatch) toleranceMm = Number(tolMatch[1]);
 
   return { shape, lengthMm, widthMm, thicknessMm, outerDiameterMm, innerDiameterMm, toleranceMm };

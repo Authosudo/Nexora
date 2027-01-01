@@ -523,7 +523,33 @@ async function run() {
     assert.ok(binHints.includes('320 x 185 x 5 mm'));
     assert.ok(!binHints.includes('noise 12 34 56'));
 
-    console.log('ALL RBAC, MASKING, CAD PARSER, AUTO-DETECT & QUOTATION VALIDATION TESTS PASSED!');
+    // 15) OCR/title-block style notations (S.S. 304, O.D./I.D., 200x100 THK 6mm, 6061-T6)
+    const ocrSpec = extractSpecsFromText({
+      title: 'Drawing OCR Output',
+      drawingName: 'drawing.png',
+      drawingText: [
+        'Base Plate: 200 x 100 THK 6mm, S.S. 304',
+        'Sleeve: O.D. 80 I.D. 50 L 100 mm, 6061-T6',
+      ].join('\n'),
+      enquiryQuantity: 5,
+      materialsMaster: master,
+      cadGeometry: {
+        source: 'LOCAL_OCR',
+        fileName: 'drawing.png',
+        family: 'PNG Drawing Image',
+        lengthMm: null,
+        widthMm: null,
+        thicknessMm: null,
+        detailNote: null,
+      },
+    });
+    assert.equal(ocrSpec.source, 'LOCAL_OCR');
+    assert.equal(ocrSpec.bomItems.length, 2);
+    assert.equal(ocrSpec.bomItems[0].thicknessMm, 6);
+    assert.equal(ocrSpec.bomItems[0].material, 'SS 304 Sheet');
+    assert.equal(ocrSpec.bomItems[1].widthMm, 80);
+
+    console.log('ALL RBAC, MASKING, CAD PARSER, AUTO-DETECT & OCR TESTS PASSED!');
   } finally {
     server.close();
   }
