@@ -51,7 +51,8 @@ import {
   stripPassword,
 } from './storage';
 
-const API_BASE = '/api';
+const API_BASE =
+  (import.meta.env.VITE_API_URL as string | undefined)?.trim().replace(/\/$/, '') || '/api';
 
 async function apiRequest<T>(path: string, token: string | null, options: RequestInit = {}): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
@@ -64,7 +65,8 @@ async function apiRequest<T>(path: string, token: string | null, options: Reques
   });
 
   const contentType = res.headers.get('content-type') ?? '';
-  const data = contentType.includes('application/json') ? await res.json() : null;
+  const isJson = contentType.includes('application/json');
+  const data = isJson ? await res.json() : null;
 
   if (!res.ok) {
     const err = new Error(data?.error ?? `Request failed (${res.status})`) as Error & {
@@ -72,6 +74,10 @@ async function apiRequest<T>(path: string, token: string | null, options: Reques
     };
     err.status = res.status;
     throw err;
+  }
+
+  if (!isJson || data === null) {
+    throw new Error('API endpoint did not return JSON.');
   }
 
   return data as T;
