@@ -8,6 +8,7 @@ dist/
 server/dist/
 client/dist/
 build/
+client/public/wasm/
 
 # Environment variables & secrets (keep .env.example)
 .env

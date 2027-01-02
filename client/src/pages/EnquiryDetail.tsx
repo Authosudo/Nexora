@@ -22,16 +22,28 @@ import { MaskedValue } from '../components/MaskedValue';
 import { PermissionGate } from '../components/PermissionGate';
 import { StatusBadge } from '../components/StatusBadge';
 import { useAuth } from '../context/AuthContext';
-import { extractPdfContentAsync, runBrowserOcr } from '../lib/drawingReader';
+import {
+  decodeTiffToPngBlob,
+  extractFromZipPackage,
+  extractPdfWithPdfJs,
+  extractPreviewImageFromBinary,
+  parseDwgWithWasm,
+  runBrowserOcr,
+} from '../lib/drawingReader';
 import {
   buildMaterialRequirements,
   classifyCadFile,
   detectDwgVersion,
+  extractDxfAnnotations,
   extractSpecsFromText,
   extractVerifiedHintsFromBinary,
   parseDxfBoundingBox,
+  parseGlbBuffer,
+  parseGltfJson,
   parseIgesContent,
   parseObjContent,
+  parsePlyContent,
+  parseSatContent,
   parseStepContent,
   parseStlBuffer,
   parseSvgDimensions,
@@ -50,14 +62,22 @@ function formatFileSize(bytes: number): string {
 const SOURCE_LABELS: Record<ExtractionSource, string> = {
   GEMINI_VISION: 'Gemini Vision AI',
   LOCAL_OCR: 'In-Browser Drawing OCR (Tesseract)',
-  PDF_PARSER: 'PDF Stream Text Parser',
-  DXF_PARSER: 'AutoCAD DXF Geometry Parser',
+  PDF_PARSER: 'PDF.js Document & Vector Parser',
+  DWG_PARSER: 'Native AutoCAD DWG Parser (LibreDWG WASM)',
+  DXF_PARSER: 'AutoCAD DXF Geometry & Text Parser',
   STEP_PARSER: 'STEP 3D CAD Parser',
   IGES_PARSER: 'IGES 3D CAD Parser',
   STL_PARSER: 'STL 3D Mesh Parser',
   OBJ_PARSER: 'Wavefront OBJ Parser',
-  SVG_PARSER: 'SVG Vector Parser',
-  CAD_BINARY: 'CAD Metadata Inspector',
+  SVG_PARSER: 'SVG Vector & Text Parser',
+  THREE_MF_PARSER: '3MF 3D Package Parser',
+  GLTF_PARSER: 'glTF / GLB 3D Parser',
+  PLY_PARSER: 'PLY 3D Mesh Parser',
+  SAT_PARSER: 'ACIS SAT Solid Parser',
+  EXCEL_PARSER: 'Excel Workbook (XLSX) Parser',
+  DOCX_PARSER: 'Word Document (DOCX) Parser',
+  ZIP_ARCHIVE: 'ZIP Drawing Package Scanner',
+  CAD_BINARY: 'CAD Binary & Preview Inspector',
   TEXT_PARSER: 'Engineering Spec Parser',
 };
 import {
@@ -350,8 +370,13 @@ export const EnquiryDetail: React.FC = () => {
       if (ext === 'dxf') {
         const text = await file.text();
         const box = parseDxfBoundingBox(text);
+        const annotations = extractDxfAnnotations(text);
+        const mergedText = annotations
+          ? [drawingText.trim(), annotations].filter(Boolean).join('\n')
+          : drawingText;
+        if (annotations) setDrawingText(mergedText);
         const hint: CadGeometryHint = {
-          source: box ? 'DXF_PARSER' : 'CAD_BINARY',
+          source: box ? 'DXF_PARSER' : annotations ? 'DXF_PARSER' : 'CAD_BINARY',
           fileName: file.name,
           family: info.family,
           lengthMm: box?.lengthMm ?? null,
@@ -359,7 +384,7 @@ export const EnquiryDetail: React.FC = () => {
           thicknessMm: box?.thicknessMm ?? null,
           fileSizeBytes: file.size,
           detailNote: box
-            ? `DXF bounding box measured: ${box.lengthMm}×${box.widthMm}${box.thicknessMm ? `×${box.thicknessMm}` : ''} mm.`
+            ? null
             : 'DXF file attached, but no readable $EXTMIN/$EXTMAX or entity geometry was found. Paste dimensions below.',
         };
         setAttachedImage(null);
@@ -368,12 +393,16 @@ export const EnquiryDetail: React.FC = () => {
           name: file.name,
           family: info.family,
           sizeBytes: file.size,
-          status: box ? 'parsed' : 'metadata',
-          note: hint.detailNote ?? info.note,
+          status: box || annotations ? 'parsed' : 'metadata',
+          note: box
+            ? `DXF measured ${box.lengthMm}×${box.widthMm}${box.thicknessMm ? `×${box.thicknessMm}` : ''} mm${annotations ? ' + annotations read' : ''}.`
+            : annotations
+              ? `Read embedded DXF text annotations (${annotations.length} chars).`
+              : hint.detailNote ?? info.note,
         });
         await runExtractionWith({
           drawingName: file.name,
-          drawingText,
+          drawingText: mergedText,
           imageBase64: null,
           imageMimeType: null,
           cadGeometry: hint,
@@ -559,40 +588,140 @@ export const EnquiryDetail: React.FC = () => {
         return;
       }
 
-      // 2) AutoCAD DWG binary header + conservative verified ASCII/UTF-16 dimension scanner
+      // 2) Native AutoCAD DWG parser (LibreDWG WebAssembly — NO conversion to DXF needed!)
       if (ext === 'dwg') {
-        const fullBuf = new Uint8Array(await file.arrayBuffer());
+        const arrayBuf = await file.arrayBuffer();
+        const fullBuf = new Uint8Array(arrayBuf);
         const dwgVer = detectDwgVersion(fullBuf);
-        const embeddedHints = extractVerifiedHintsFromBinary(fullBuf);
-        const note = embeddedHints
-          ? `${dwgVer ? `Detected ${dwgVer}` : 'Binary AutoCAD DWG'} (${formatFileSize(file.size)}) — extracted explicit dimension strings from file metadata. Verify against drawing.`
-          : `${dwgVer ? `Detected ${dwgVer}` : 'Binary AutoCAD DWG'} (${formatFileSize(file.size)}). ${info.note}`;
+        setOcrStatus('Loading native AutoCAD DWG engine...');
+        let wasmResult: Awaited<ReturnType<typeof parseDwgWithWasm>> = null;
+        try {
+          wasmResult = await parseDwgWithWasm(arrayBuf, (_pct, status) => setOcrStatus(status));
+        } finally {
+          setOcrStatus(null);
+        }
+
+        let extractedText = wasmResult?.annotations ?? '';
+        let previewDataUrl: string | null = null;
+        if (wasmResult?.thumbnailBlob) {
+          previewDataUrl = await new Promise<string | null>((resolve) => {
+            const r = new FileReader();
+            r.onload = () => resolve(typeof r.result === 'string' ? r.result : null);
+            r.onerror = () => resolve(null);
+            r.readAsDataURL(wasmResult!.thumbnailBlob!);
+          });
+          if (previewDataUrl) {
+            setAttachedImage({ dataUrl: previewDataUrl, mimeType: wasmResult.thumbnailBlob.type });
+          }
+          // If WASM found neither geometry nor text, OCR the embedded DWG thumbnail preview
+          if (!wasmResult.lengthMm && !extractedText.trim()) {
+            setOcrStatus('Reading DWG preview thumbnail with OCR...');
+            try {
+              extractedText = await runBrowserOcr(wasmResult.thumbnailBlob, (pct, st) =>
+                setOcrStatus(`DWG thumbnail OCR (${pct}%): ${st}`)
+              );
+            } catch {
+              // ignore thumbnail OCR error
+            } finally {
+              setOcrStatus(null);
+            }
+          }
+        }
+
+        // Conservative binary scan backup if WASM didn't return annotations
+        if (!extractedText.trim()) {
+          extractedText = extractVerifiedHintsFromBinary(fullBuf);
+        }
+
+        const hasGeom = Boolean(wasmResult?.lengthMm && wasmResult?.widthMm);
+        const hasAny = hasGeom || Boolean(extractedText.trim());
+        const mergedText = extractedText
+          ? [drawingText.trim(), extractedText].filter(Boolean).join('\n')
+          : drawingText;
+        if (extractedText) setDrawingText(mergedText);
+
         const hint: CadGeometryHint = {
-          source: 'CAD_BINARY',
+          source: hasGeom || (wasmResult && extractedText) ? 'DWG_PARSER' : 'CAD_BINARY',
           fileName: file.name,
           family: dwgVer ? `AutoCAD DWG — ${dwgVer}` : info.family,
-          lengthMm: null,
-          widthMm: null,
-          thicknessMm: null,
+          lengthMm: wasmResult?.lengthMm ?? null,
+          widthMm: wasmResult?.widthMm ?? null,
+          thicknessMm: wasmResult?.thicknessMm ?? null,
+          unitLabel: wasmResult?.unitLabel ?? null,
           fileSizeBytes: file.size,
-          detailNote: note,
+          detailNote: hasGeom
+            ? null
+            : hasAny
+              ? null
+              : `${dwgVer ?? 'AutoCAD DWG'} parsed (${wasmResult?.entityCount ?? 0} entities), no dimensions detected. Verify or enter manually.`,
         };
-        const mergedText = embeddedHints
-          ? [drawingText.trim(), embeddedHints].filter(Boolean).join('\n')
-          : drawingText;
-        if (embeddedHints) setDrawingText(mergedText);
-        setAttachedImage(null);
+        if (!previewDataUrl) setAttachedImage(null);
         setCadGeometry(hint);
         setAttachedFileMeta({
           name: file.name,
           family: hint.family,
           sizeBytes: file.size,
-          status: embeddedHints ? 'parsed' : 'metadata',
-          note,
+          status: hasAny ? 'parsed' : 'metadata',
+          note: hasGeom
+            ? `DWG parsed natively (${wasmResult!.entityCount} entities, ${wasmResult!.unitLabel}): ${wasmResult!.lengthMm}×${wasmResult!.widthMm}${wasmResult!.thicknessMm ? `×${wasmResult!.thicknessMm}` : ''} mm${extractedText ? ' + annotations' : ''}.`
+            : extractedText
+              ? `Read annotations directly from ${dwgVer ?? 'DWG'} (${extractedText.length} chars).`
+              : hint.detailNote ?? info.note,
         });
         await runExtractionWith({
           drawingName: file.name,
           drawingText: mergedText,
+          imageBase64: previewDataUrl,
+          imageMimeType: previewDataUrl ? wasmResult?.thumbnailBlob?.type ?? 'image/png' : null,
+          cadGeometry: hint,
+        });
+        return;
+      }
+
+      // 2b) Additional native 3D open formats: ACIS SAT, PLY, glTF, GLB
+      if (ext === 'sat' || ext === 'ply' || ext === 'gltf' || ext === 'glb') {
+        let parsed: { lengthMm: number; widthMm: number; thicknessMm: number | null; unitLabel?: string } | null = null;
+        let src: ExtractionSource = 'CAD_BINARY';
+        if (ext === 'sat') {
+          parsed = parseSatContent(await file.text());
+          src = 'SAT_PARSER';
+        } else if (ext === 'ply') {
+          parsed = parsePlyContent(await file.text());
+          src = 'PLY_PARSER';
+        } else if (ext === 'gltf') {
+          parsed = parseGltfJson(await file.text());
+          src = 'GLTF_PARSER';
+        } else if (ext === 'glb') {
+          parsed = parseGlbBuffer(new Uint8Array(await file.arrayBuffer()));
+          src = 'GLTF_PARSER';
+        }
+        const hint: CadGeometryHint = {
+          source: parsed ? src : 'CAD_BINARY',
+          fileName: file.name,
+          family: info.family,
+          lengthMm: parsed?.lengthMm ?? null,
+          widthMm: parsed?.widthMm ?? null,
+          thicknessMm: parsed?.thicknessMm ?? null,
+          unitLabel: parsed?.unitLabel ?? null,
+          fileSizeBytes: file.size,
+          detailNote: parsed
+            ? null
+            : `${info.family} attached, but no readable bounding-box geometry was found.`,
+        };
+        setAttachedImage(null);
+        setCadGeometry(hint);
+        setAttachedFileMeta({
+          name: file.name,
+          family: info.family,
+          sizeBytes: file.size,
+          status: parsed ? 'parsed' : 'metadata',
+          note: parsed
+            ? `${info.family} bounding box: ${parsed.lengthMm}×${parsed.widthMm}${parsed.thicknessMm ? `×${parsed.thicknessMm}` : ''} mm.`
+            : hint.detailNote ?? info.note,
+        });
+        await runExtractionWith({
+          drawingName: file.name,
+          drawingText,
           imageBase64: null,
           imageMimeType: null,
           cadGeometry: hint,
@@ -600,12 +729,86 @@ export const EnquiryDetail: React.FC = () => {
         return;
       }
 
-      // 3) Plain text / CSV / MD / JSON specs
+      // 2c) ZIP-based CAD, Office & Archive formats (.3mf, .xlsx, .xlsm, .docx, .f3d, .zip)
+      if (['3mf', 'xlsx', 'xlsm', 'docx', 'f3d', 'zip'].includes(ext)) {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        setOcrStatus(`Unpacking ${ext.toUpperCase()} package...`);
+        let zipResult: Awaited<ReturnType<typeof extractFromZipPackage>> = null;
+        try {
+          zipResult = await extractFromZipPackage(bytes, ext, file.name, (_pct, st) => setOcrStatus(st));
+        } finally {
+          setOcrStatus(null);
+        }
+
+        if (zipResult) {
+          let extractedText = zipResult.text;
+          let previewDataUrl: string | null = null;
+          if (zipResult.previewBlob) {
+            previewDataUrl = await new Promise<string | null>((resolve) => {
+              const r = new FileReader();
+              r.onload = () => resolve(typeof r.result === 'string' ? r.result : null);
+              r.onerror = () => resolve(null);
+              r.readAsDataURL(zipResult!.previewBlob!);
+            });
+            if (previewDataUrl) {
+              setAttachedImage({ dataUrl: previewDataUrl, mimeType: zipResult.previewBlob.type });
+            }
+            if (!zipResult.geometry && !extractedText.trim()) {
+              setOcrStatus(`Running OCR on embedded preview inside ${ext.toUpperCase()}...`);
+              try {
+                extractedText = await runBrowserOcr(zipResult.previewBlob, (pct, st) =>
+                  setOcrStatus(`Preview OCR (${pct}%): ${st}`)
+                );
+              } finally {
+                setOcrStatus(null);
+              }
+            }
+          }
+          const mergedText = extractedText
+            ? [drawingText.trim(), extractedText].filter(Boolean).join('\n')
+            : drawingText;
+          if (extractedText) setDrawingText(mergedText);
+
+          const hint: CadGeometryHint | null =
+            zipResult.geometry ??
+            (extractedText
+              ? {
+                  source: zipResult.source,
+                  fileName: file.name,
+                  family: info.family,
+                  lengthMm: null,
+                  widthMm: null,
+                  thicknessMm: null,
+                  fileSizeBytes: file.size,
+                  detailNote: null,
+                }
+              : null);
+          setCadGeometry(hint);
+          setAttachedFileMeta({
+            name: file.name,
+            family: info.family,
+            sizeBytes: file.size,
+            status: zipResult.geometry || extractedText ? 'parsed' : 'metadata',
+            note: zipResult.summaryNote,
+          });
+          await runExtractionWith({
+            drawingName: file.name,
+            drawingText: mergedText,
+            imageBase64: previewDataUrl,
+            imageMimeType: previewDataUrl ? zipResult.previewBlob?.type ?? 'image/png' : null,
+            cadGeometry: hint,
+          });
+          return;
+        }
+      }
+
+      // 3) Plain text / CSV / MD / JSON / XML / RTF specs
       if (
         file.type.startsWith('text/') ||
-        ['csv', 'txt', 'md', 'json'].includes(ext)
+        ['csv', 'txt', 'md', 'json', 'xml', 'rtf'].includes(ext)
       ) {
-        const textContent = (await file.text()).slice(0, 60000);
+        let textContent = (await file.text()).slice(0, 60000);
+        if (ext === 'xml') textContent = textContent.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
         setDrawingText(textContent);
         setAttachedImage(null);
         setCadGeometry(null);
@@ -626,7 +829,65 @@ export const EnquiryDetail: React.FC = () => {
         return;
       }
 
-      // 4) Images & PDF — FlateDecode PDF decompression + embedded JPEG OCR + in-browser Tesseract OCR
+      // 3b) TIFF scanned drawings (.tif / .tiff) -> utif2 PNG decode -> preview + Tesseract OCR
+      if (ext === 'tif' || ext === 'tiff' || file.type === 'image/tiff') {
+        setOcrStatus('Decoding TIFF drawing image...');
+        const pngBlob = await decodeTiffToPngBlob(new Uint8Array(await file.arrayBuffer()));
+        if (pngBlob) {
+          const previewUrl = await new Promise<string | null>((resolve) => {
+            const r = new FileReader();
+            r.onload = () => resolve(typeof r.result === 'string' ? r.result : null);
+            r.onerror = () => resolve(null);
+            r.readAsDataURL(pngBlob);
+          });
+          if (previewUrl) setAttachedImage({ dataUrl: previewUrl, mimeType: 'image/png' });
+          let ocrText = '';
+          try {
+            ocrText = await runBrowserOcr(pngBlob, (pct, st) =>
+              setOcrStatus(`TIFF OCR (${pct}%): ${st}`)
+            );
+          } finally {
+            setOcrStatus(null);
+          }
+          const mergedText = ocrText
+            ? [drawingText.trim(), ocrText].filter(Boolean).join('\n')
+            : drawingText;
+          if (ocrText) setDrawingText(mergedText);
+          const hint: CadGeometryHint | null = ocrText
+            ? {
+                source: 'LOCAL_OCR',
+                fileName: file.name,
+                family: info.family,
+                lengthMm: null,
+                widthMm: null,
+                thicknessMm: null,
+                fileSizeBytes: file.size,
+                detailNote: null,
+              }
+            : null;
+          setCadGeometry(hint);
+          setAttachedFileMeta({
+            name: file.name,
+            family: info.family,
+            sizeBytes: file.size,
+            status: ocrText ? 'parsed' : 'vision',
+            note: ocrText
+              ? `Decoded TIFF & read ${ocrText.length} chars via OCR.`
+              : 'TIFF decoded for preview, no readable text found.',
+          });
+          await runExtractionWith({
+            drawingName: file.name,
+            drawingText: mergedText,
+            imageBase64: previewUrl,
+            imageMimeType: previewUrl ? 'image/png' : null,
+            cadGeometry: hint,
+          });
+          return;
+        }
+        setOcrStatus(null);
+      }
+
+      // 4) Images & PDF — pdfjs-dist text + canvas render OCR + Tesseract.js OCR
       if (
         (file.type.startsWith('image/') && !file.type.includes('tiff')) ||
         file.type === 'application/pdf' ||
@@ -649,7 +910,7 @@ export const EnquiryDetail: React.FC = () => {
                   ? 'image/bmp'
                   : 'image/jpeg');
 
-        if (file.size <= 8 * 1024 * 1024) {
+        if (!isPdf && file.size <= 8 * 1024 * 1024) {
           dataUrl = await new Promise<string>((resolve, reject) => {
             const reader = new FileReader();
             reader.onload = () =>
@@ -660,24 +921,32 @@ export const EnquiryDetail: React.FC = () => {
             reader.readAsDataURL(file);
           });
           setAttachedImage({ dataUrl, mimeType });
-        } else {
-          setAttachedImage(null);
         }
 
         if (isPdf) {
-          setOcrStatus('Decompressing PDF streams & scanning drawing text...');
+          setOcrStatus('Reading PDF with pdf.js engine...');
           try {
             const pdfBytes = new Uint8Array(await file.arrayBuffer());
-            const pdfResult = await extractPdfContentAsync(pdfBytes);
+            const pdfResult = await extractPdfWithPdfJs(pdfBytes, (_pct, status) => {
+              setOcrStatus(status);
+            });
             extractedText = pdfResult.text;
-
-            // If PDF is a scanned raster drawing (no text streams), run OCR on embedded page image
-            if (!extractedText.trim() && pdfResult.embeddedImages.length > 0) {
-              detectedSource = 'LOCAL_OCR';
-              setOcrStatus('Scanned PDF detected — running in-browser OCR (0%)...');
-              extractedText = await runBrowserOcr(pdfResult.embeddedImages[0], (pct, status) => {
-                setOcrStatus(`Scanned PDF OCR (${pct}%): ${status}`);
+            detectedSource = pdfResult.usedOcr ? 'LOCAL_OCR' : 'PDF_PARSER';
+            if (pdfResult.previewDataUrl) {
+              dataUrl = pdfResult.previewDataUrl;
+              mimeType = 'image/png';
+              setAttachedImage({ dataUrl: pdfResult.previewDataUrl, mimeType: 'image/png' });
+            } else if (file.size <= 8 * 1024 * 1024) {
+              dataUrl = await new Promise<string>((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onload = () =>
+                  typeof reader.result === 'string'
+                    ? resolve(reader.result)
+                    : reject(new Error('Could not read PDF.'));
+                reader.onerror = () => reject(new Error('File read error.'));
+                reader.readAsDataURL(file);
               });
+              setAttachedImage({ dataUrl, mimeType: 'application/pdf' });
             }
           } catch (pdfErr) {
             console.warn('PDF/OCR read warning:', pdfErr);
@@ -685,8 +954,6 @@ export const EnquiryDetail: React.FC = () => {
             setOcrStatus(null);
           }
         } else {
-          // Image upload (PNG / JPG / WEBP / BMP): run real in-browser OCR when in Local Mode
-          // (or even in API mode if server lacks GEMINI_API_KEY, having OCR text ensures extraction works!)
           setOcrStatus('Reading drawing image with OCR (0%)...');
           try {
             extractedText = await runBrowserOcr(file, (pct, status) => {
@@ -726,8 +993,8 @@ export const EnquiryDetail: React.FC = () => {
           note: extractedText
             ? `Read ${extractedText.length} characters via ${SOURCE_LABELS[detectedSource]}. Verify extracted dimensions below.`
             : isPdf
-              ? `No embedded text or raster JPEG found in PDF. Add GEMINI_API_KEY on server or paste title-block notes below.`
-              : `No readable text detected by OCR in image. Ensure text is clear or paste dimensions below.`,
+              ? `PDF rendered but no readable dimension text detected. Verify image clarity or enter dimensions manually.`
+              : `No readable text detected by OCR in image. Ensure text is clear or enter dimensions manually.`,
         });
         await runExtractionWith({
           drawingName: file.name,
@@ -739,39 +1006,81 @@ export const EnquiryDetail: React.FC = () => {
         return;
       }
 
-      // 5) Accept ALL other proprietary CAD, Office, Archive & unknown formats cleanly + scan verified hints
-      const rawBuf = file.size <= 5 * 1024 * 1024 ? new Uint8Array(await file.arrayBuffer()) : null;
-      const embeddedHints = rawBuf ? extractVerifiedHintsFromBinary(rawBuf) : '';
-      const mergedText = embeddedHints
-        ? [drawingText.trim(), embeddedHints].filter(Boolean).join('\n')
+      // 5) Proprietary CAD & any other binary: scan embedded PNG/JPEG preview image (OCR!) + verified dimension hints
+      const rawBuf = file.size <= 15 * 1024 * 1024 ? new Uint8Array(await file.arrayBuffer()) : null;
+      let embeddedText = rawBuf ? extractVerifiedHintsFromBinary(rawBuf) : '';
+      let previewDataUrl: string | null = null;
+      let previewMime = 'image/png';
+      let usedPreviewOcr = false;
+
+      if (rawBuf) {
+        const previewBlob = extractPreviewImageFromBinary(rawBuf);
+        if (previewBlob) {
+          previewMime = previewBlob.type;
+          previewDataUrl = await new Promise<string | null>((resolve) => {
+            const r = new FileReader();
+            r.onload = () => resolve(typeof r.result === 'string' ? r.result : null);
+            r.onerror = () => resolve(null);
+            r.readAsDataURL(previewBlob);
+          });
+          if (previewDataUrl) {
+            setAttachedImage({ dataUrl: previewDataUrl, mimeType: previewMime });
+          }
+          if (!embeddedText.trim()) {
+            setOcrStatus(`Running OCR on embedded ${info.family} preview...`);
+            try {
+              const ocrOut = await runBrowserOcr(previewBlob, (pct, st) =>
+                setOcrStatus(`CAD preview OCR (${pct}%): ${st}`)
+              );
+              if (ocrOut.trim()) {
+                embeddedText = ocrOut;
+                usedPreviewOcr = true;
+              }
+            } catch {
+              // ignore preview OCR error
+            } finally {
+              setOcrStatus(null);
+            }
+          }
+        } else {
+          setAttachedImage(null);
+        }
+      }
+
+      const mergedText = embeddedText
+        ? [drawingText.trim(), embeddedText].filter(Boolean).join('\n')
         : drawingText;
-      if (embeddedHints) setDrawingText(mergedText);
+      if (embeddedText) setDrawingText(mergedText);
+
       const hint: CadGeometryHint = {
-        source: 'CAD_BINARY',
+        source: usedPreviewOcr ? 'LOCAL_OCR' : 'CAD_BINARY',
         fileName: file.name,
         family: info.family,
         lengthMm: null,
         widthMm: null,
         thicknessMm: null,
         fileSizeBytes: file.size,
-        detailNote: embeddedHints
-          ? `${info.family} (${formatFileSize(file.size)}) — detected explicit dimension metadata in file. Verify against CAD.`
+        detailNote: embeddedText
+          ? null
           : `${info.family} (${formatFileSize(file.size)}) attached. ${info.note}`,
       };
-      setAttachedImage(null);
       setCadGeometry(hint);
       setAttachedFileMeta({
         name: file.name,
         family: info.family,
         sizeBytes: file.size,
-        status: embeddedHints ? 'parsed' : 'metadata',
-        note: hint.detailNote ?? info.note,
+        status: embeddedText ? 'parsed' : 'metadata',
+        note: embeddedText
+          ? usedPreviewOcr
+            ? `Extracted preview text from ${info.family} via OCR (${embeddedText.length} chars).`
+            : `Detected explicit dimension metadata inside ${info.family}.`
+          : hint.detailNote ?? info.note,
       });
       await runExtractionWith({
         drawingName: file.name,
         drawingText: mergedText,
-        imageBase64: null,
-        imageMimeType: null,
+        imageBase64: previewDataUrl,
+        imageMimeType: previewDataUrl ? previewMime : null,
         cadGeometry: hint,
       });
     } catch (err) {

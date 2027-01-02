@@ -11,12 +11,18 @@ import {
   classifyCadFile,
   computePartWeightKg,
   detectDwgVersion,
+  extractDxfAnnotations,
   extractSpecsFromText,
   extractTextFromPdfBuffer,
   extractVerifiedHintsFromBinary,
+  parse3mfModelXml,
   parseDxfBoundingBox,
+  parseGlbBuffer,
+  parseGltfJson,
   parseIgesContent,
   parseObjContent,
+  parsePlyContent,
+  parseSatContent,
   parseStepContent,
   parseStlBuffer,
   parseSvgDimensions,
@@ -549,7 +555,60 @@ async function run() {
     assert.equal(ocrSpec.bomItems[0].material, 'SS 304 Sheet');
     assert.equal(ocrSpec.bomItems[1].widthMm, 80);
 
-    console.log('ALL RBAC, MASKING, CAD PARSER, AUTO-DETECT & OCR TESTS PASSED!');
+    // 16) DXF TEXT/MTEXT annotations, ACIS SAT, PLY, glTF, GLB, 3MF
+    const dxfWithNotes = [
+      '0', 'SECTION', '2', 'ENTITIES',
+      '0', 'MTEXT', '1', '{\\fArial;Material: SS 304\\PThickness: 5 mm}',
+      '0', 'TEXT', '1', '%%c50 Shaft',
+      '0', 'ENDSEC',
+    ].join('\n');
+    const dxfNotes = extractDxfAnnotations(dxfWithNotes);
+    assert.ok(dxfNotes.includes('SS 304'));
+    assert.ok(dxfNotes.includes('Ø50 Shaft'));
+
+    const satBox = parseSatContent('point $-1 $-1 0 0 0\npoint $-1 $-1 210 115 9\n');
+    assert.ok(satBox);
+    assert.equal(satBox.lengthMm, 210);
+    assert.equal(satBox.widthMm, 115);
+    assert.equal(satBox.thicknessMm, 9);
+
+    const plyBox = parsePlyContent('ply\nformat ascii 1.0\nelement vertex 2\nend_header\n0 0 0\n160 75 12\n');
+    assert.ok(plyBox);
+    assert.equal(plyBox.lengthMm, 160);
+    assert.equal(plyBox.widthMm, 75);
+    assert.equal(plyBox.thicknessMm, 12);
+
+    const gltfJson = JSON.stringify({
+      meshes: [{ primitives: [{ attributes: { POSITION: 0 } }] }],
+      accessors: [{ min: [0, 0, 0], max: [0.5, 0.25, 0.02] }],
+    });
+    const gltfBox = parseGltfJson(gltfJson);
+    assert.ok(gltfBox);
+    assert.equal(gltfBox.lengthMm, 500);
+    assert.equal(gltfBox.widthMm, 250);
+    assert.equal(gltfBox.thicknessMm, 20);
+
+    const jsonBytes = Buffer.from(gltfJson, 'utf8');
+    const glb = new ArrayBuffer(20 + jsonBytes.length);
+    const glbDv = new DataView(glb);
+    glbDv.setUint32(0, 0x46546c67, true); // magic 'glTF'
+    glbDv.setUint32(4, 2, true); // version
+    glbDv.setUint32(8, glb.byteLength, true);
+    glbDv.setUint32(12, jsonBytes.length, true);
+    glbDv.setUint32(16, 0x4e4f534a, true); // 'JSON'
+    new Uint8Array(glb, 20).set(jsonBytes);
+    const glbBox = parseGlbBuffer(new Uint8Array(glb));
+    assert.ok(glbBox);
+    assert.equal(glbBox.lengthMm, 500);
+
+    const xml3mf = '<model unit="inch"><resources><object><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="10" y="5" z="1"/></vertices></mesh></object></resources></model>';
+    const box3mf = parse3mfModelXml(xml3mf);
+    assert.ok(box3mf);
+    assert.equal(box3mf.lengthMm, 254);
+    assert.equal(box3mf.widthMm, 127);
+    assert.equal(box3mf.thicknessMm, 25.4);
+
+    console.log('ALL RBAC, MASKING, UNIVERSAL CAD/DWG/PDF/OCR/3MF/GLTF TESTS PASSED!');
   } finally {
     server.close();
   }

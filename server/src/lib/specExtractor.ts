@@ -36,12 +36,20 @@ export type ExtractionSource =
   | 'LOCAL_OCR'
   | 'PDF_PARSER'
   | 'TEXT_PARSER'
+  | 'DWG_PARSER'
   | 'DXF_PARSER'
   | 'STEP_PARSER'
   | 'IGES_PARSER'
   | 'STL_PARSER'
   | 'OBJ_PARSER'
   | 'SVG_PARSER'
+  | 'THREE_MF_PARSER'
+  | 'GLTF_PARSER'
+  | 'PLY_PARSER'
+  | 'SAT_PARSER'
+  | 'EXCEL_PARSER'
+  | 'DOCX_PARSER'
+  | 'ZIP_ARCHIVE'
   | 'CAD_BINARY';
 
 export interface CadFileInfo {
@@ -1035,6 +1043,209 @@ export function parseSvgDimensions(svgText: string): {
   return null;
 }
 
+/**
+ * Extract readable TEXT / MTEXT / DIMENSION / ATTRIB strings from ASCII DXF files.
+ */
+export function extractDxfAnnotations(dxfContent: string): string {
+  const lines = dxfContent.split(/\r?\n/).map((l) => l.trim());
+  const entStart = lines.findIndex((l) => l === 'ENTITIES');
+  if (entStart === -1) return '';
+  const notes: string[] = [];
+  let entityType = '';
+  for (let i = entStart + 1; i + 1 < lines.length; i += 2) {
+    const code = lines[i];
+    const val = lines[i + 1];
+    if (code === '0') {
+      entityType = val.toUpperCase();
+      if (entityType === 'ENDSEC' || entityType === 'EOF') break;
+      continue;
+    }
+    if ((code === '1' || code === '3') && ['TEXT', 'MTEXT', 'ATTRIB', 'ATTDEF', 'DIMENSION'].includes(entityType)) {
+      const cleaned = val
+        .replace(/\\[A-Za-z][^;]*;/g, ' ')
+        .replace(/\\P/gi, '\n')
+        .replace(/%%[cC]/g, 'Ø')
+        .replace(/%%[pP]/g, '±')
+        .replace(/[{}]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (cleaned && cleaned !== '<>' && !notes.includes(cleaned)) {
+        notes.push(cleaned);
+        if (notes.length >= 200) break;
+      }
+    }
+  }
+  return notes.join('\n').slice(0, 8000);
+}
+
+/**
+ * Parse ACIS Solid (.sat) ASCII coordinates.
+ */
+export function parseSatContent(satText: string): {
+  lengthMm: number;
+  widthMm: number;
+  thicknessMm: number | null;
+  pointCount: number;
+} | null {
+  const ptRegex = /\bpoint\s+\$\S+\s+\$\S+\s+([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s+([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s+([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)/gi;
+  let minX = Infinity; let maxX = -Infinity;
+  let minY = Infinity; let maxY = -Infinity;
+  let minZ = Infinity; let maxZ = -Infinity;
+  let pointCount = 0;
+  let m: RegExpExecArray | null;
+  while ((m = ptRegex.exec(satText)) !== null) {
+    const x = Number(m[1]); const y = Number(m[2]); const z = Number(m[3]);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
+    minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+    minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+    minZ = Math.min(minZ, z); maxZ = Math.max(maxZ, z);
+    pointCount++;
+  }
+  if (pointCount < 2) return null;
+  const box = finalizeBox(minX, maxX, minY, maxY, minZ, maxZ, 1);
+  return box ? { ...box, pointCount } : null;
+}
+
+/**
+ * Parse ASCII PLY mesh vertex bounds.
+ */
+export function parsePlyContent(plyText: string): {
+  lengthMm: number;
+  widthMm: number;
+  thicknessMm: number | null;
+  vertexCount: number;
+} | null {
+  if (!/^ply\b/i.test(plyText.trim())) return null;
+  if (!/format\s+ascii/i.test(plyText)) return null;
+  const vMatch = plyText.match(/element\s+vertex\s+(\d+)/i);
+  const endHeaderIdx = plyText.indexOf('end_header');
+  if (!vMatch || endHeaderIdx === -1) return null;
+  const vTotal = Number(vMatch[1]);
+  const lines = plyText.slice(endHeaderIdx + 'end_header'.length).trim().split(/\r?\n/);
+  let minX = Infinity; let maxX = -Infinity;
+  let minY = Infinity; let maxY = -Infinity;
+  let minZ = Infinity; let maxZ = -Infinity;
+  let vertexCount = 0;
+  for (let i = 0; i < Math.min(lines.length, vTotal); i++) {
+    const cols = lines[i].trim().split(/\s+/);
+    if (cols.length < 3) continue;
+    const x = Number(cols[0]); const y = Number(cols[1]); const z = Number(cols[2]);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
+    minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+    minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+    minZ = Math.min(minZ, z); maxZ = Math.max(maxZ, z);
+    vertexCount++;
+  }
+  if (vertexCount < 2) return null;
+  const box = finalizeBox(minX, maxX, minY, maxY, minZ, maxZ, 1);
+  return box ? { ...box, vertexCount } : null;
+}
+
+/**
+ * Parse glTF (.gltf JSON) POSITION accessor min/max bounds.
+ */
+export function parseGltfJson(jsonText: string): {
+  lengthMm: number;
+  widthMm: number;
+  thicknessMm: number | null;
+  unitLabel: string;
+} | null {
+  try {
+    const doc = JSON.parse(jsonText) as {
+      meshes?: Array<{ primitives?: Array<{ attributes?: { POSITION?: number } }> }>;
+      accessors?: Array<{ min?: number[]; max?: number[] }>;
+    };
+    const accessors = doc.accessors ?? [];
+    let minX = Infinity; let maxX = -Infinity;
+    let minY = Infinity; let maxY = -Infinity;
+    let minZ = Infinity; let maxZ = -Infinity;
+    let found = 0;
+    for (const mesh of doc.meshes ?? []) {
+      for (const prim of mesh.primitives ?? []) {
+        const idx = prim.attributes?.POSITION;
+        if (typeof idx !== 'number') continue;
+        const acc = accessors[idx];
+        if (!acc?.min || !acc?.max || acc.min.length < 3 || acc.max.length < 3) continue;
+        minX = Math.min(minX, acc.min[0]); maxX = Math.max(maxX, acc.max[0]);
+        minY = Math.min(minY, acc.min[1]); maxY = Math.max(maxY, acc.max[1]);
+        minZ = Math.min(minZ, acc.min[2]); maxZ = Math.max(maxZ, acc.max[2]);
+        found++;
+      }
+    }
+    if (found === 0) return null;
+    // glTF standard unit is meters -> convert to mm
+    const box = finalizeBox(minX, maxX, minY, maxY, minZ, maxZ, 1000);
+    return box ? { ...box, unitLabel: 'm (glTF) → mm' } : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Parse binary GLB (.glb) container by extracting its JSON chunk and reading POSITION min/max.
+ */
+export function parseGlbBuffer(bytes: Uint8Array): {
+  lengthMm: number;
+  widthMm: number;
+  thicknessMm: number | null;
+  unitLabel: string;
+} | null {
+  if (bytes.byteLength < 20) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const magic = view.getUint32(0, true);
+  if (magic !== 0x46546c67) return null; // 'glTF'
+  const jsonLen = view.getUint32(12, true);
+  const jsonType = view.getUint32(16, true);
+  if (jsonType !== 0x4e4f534a || 20 + jsonLen > bytes.byteLength) return null; // 'JSON'
+  const jsonText = new TextDecoder('utf-8').decode(bytes.subarray(20, 20 + jsonLen));
+  return parseGltfJson(jsonText);
+}
+
+/**
+ * Parse 3MF XML model file (3D/3dmodel.model inside .3mf ZIP package).
+ */
+export function parse3mfModelXml(xmlText: string): {
+  lengthMm: number;
+  widthMm: number;
+  thicknessMm: number | null;
+  unitLabel: string;
+  vertexCount: number;
+} | null {
+  const unitMatch = xmlText.match(/\bunit\s*=\s*["']([a-zA-Z]+)["']/i);
+  const unit = (unitMatch?.[1] ?? 'millimeter').toLowerCase();
+  const scaleToMm =
+    unit === 'inch'
+      ? 25.4
+      : unit === 'centimeter'
+        ? 10
+        : unit === 'meter'
+          ? 1000
+          : unit === 'foot'
+            ? 304.8
+            : unit === 'micron'
+              ? 0.001
+              : 1;
+  const unitLabel = scaleToMm === 1 ? 'mm' : `${unit} → mm`;
+
+  const vRegex = /<vertex\b[^>]*\bx=["']([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)["'][^>]*\by=["']([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)["'][^>]*\bz=["']([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)["']/gi;
+  let minX = Infinity; let maxX = -Infinity;
+  let minY = Infinity; let maxY = -Infinity;
+  let minZ = Infinity; let maxZ = -Infinity;
+  let vertexCount = 0;
+  let m: RegExpExecArray | null;
+  while ((m = vRegex.exec(xmlText)) !== null) {
+    const x = Number(m[1]); const y = Number(m[2]); const z = Number(m[3]);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
+    minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+    minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+    minZ = Math.min(minZ, z); maxZ = Math.max(maxZ, z);
+    vertexCount++;
+  }
+  if (vertexCount < 2) return null;
+  const box = finalizeBox(minX, maxX, minY, maxY, minZ, maxZ, scaleToMm);
+  return box ? { ...box, unitLabel, vertexCount } : null;
+}
+
 interface ParsedDimensionBlock {
   shape: 'RECTANGULAR' | 'CYLINDRICAL' | 'HOLLOW_TUBE';
   lengthMm: number | null;
@@ -1234,12 +1445,9 @@ export function extractSpecsFromText(input: {
     );
   }
 
-  // 1) Pre-parsed CAD geometry hint (from client-side binary STL, large STEP, DWG metadata, etc.)
+  // 1) Pre-parsed CAD geometry hint (from client-side DWG WASM, binary STL, 3MF, PDF, OCR, etc.)
   if (input.cadGeometry) {
     detectedSource = input.cadGeometry.source;
-    if (input.cadGeometry.detailNote) {
-      warnings.push(input.cadGeometry.detailNote);
-    }
     if (input.cadGeometry.lengthMm && input.cadGeometry.widthMm) {
       cadBox = {
         lengthMm: input.cadGeometry.lengthMm,
@@ -1248,6 +1456,8 @@ export function extractSpecsFromText(input: {
         unitLabel: input.cadGeometry.unitLabel ?? null,
         partNames: input.cadGeometry.partNames,
       };
+    } else if (input.cadGeometry.detailNote) {
+      warnings.push(input.cadGeometry.detailNote);
     }
   } else {
     // 2) Native server/text auto-detection for raw ASCII CAD formats pasted or uploaded
